@@ -10,6 +10,10 @@ on:
         description: Deploy a successful main build to production
         type: boolean
         default: false
+      artifact_revision:
+        description: Optional existing tested main image revision to redeploy
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -36,6 +40,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        if: inputs.artifact_revision == ''
         with:
           context: .
           platforms: linux/amd64
@@ -46,8 +51,18 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/ccfwwm/AIStudio2API
+      - name: Reuse tested production image
+        if: inputs.artifact_revision != '' && github.ref == 'refs/heads/main'
+        env:
+          ARTIFACT_REVISION: ${{ inputs.artifact_revision }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          git fetch origin "$ARTIFACT_REVISION"
+          git merge-base --is-ancestor "$ARTIFACT_REVISION" HEAD
+          docker pull "ghcr.io/ccfwwm/aistudio2api:sha-$ARTIFACT_REVISION"
       - name: Publish immutable revision
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && inputs.artifact_revision == ''
         run: docker push "ghcr.io/ccfwwm/aistudio2api:sha-$GITHUB_SHA"
       - name: Deploy verified image
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy)
@@ -57,6 +72,7 @@ jobs:
           DEPLOY_PORT: ${{ secrets.PROD_PORT }}
           DEPLOY_USER: ${{ secrets.PROD_USER }}
           KNOWN_HOSTS: ${{ secrets.PROD_KNOWN_HOSTS }}
+          RELEASE_SHA: ${{ inputs.artifact_revision || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -64,7 +80,9 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/media_deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          image="ghcr.io/ccfwwm/aistudio2api:sha-$GITHUB_SHA"
-          digest=$(docker image inspect "$image" --format '{{.Id}}')
-          docker save "$image" | gzip -1 | ssh -i ~/.ssh/media_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA $digest"
-          rm -f ~/.ssh/media_deploy
+          image="ghcr.io/ccfwwm/aistudio2api:sha-$RELEASE_SHA"
+          archive="$RUNNER_TEMP/media-image.tar"
+          trap 'rm -f ~/.ssh/media_deploy "$archive"' EXIT
+          docker save -o "$archive" "$image"
+          digest="sha256:$(sha256sum "$archive" | cut -d' ' -f1)"
+          gzip -1 -c "$archive" | ssh -i ~/.ssh/media_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $RELEASE_SHA $digest"

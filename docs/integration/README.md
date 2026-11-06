@@ -87,7 +87,7 @@ sub2api 对外仍返回自身任务和附件链接，原始 CDN URL 可在 AIStu
 PR 只检查及构建；main 推送成功后发布 GHCR 的 SHA 标签并自动部署。
 工作流需要 `PROD_SSH_KEY,PROD_HOST,PROD_PORT,PROD_USER,PROD_KNOWN_HOSTS` Secrets。
 SSH Key 在服务器使用 forced command，只能调用本项目的部署脚本。
-镜像经 SSH 传输并核对 image ID，不在服务器保存 GitHub 管理凭据。
+镜像经 SSH 传输并核对整个镜像归档的 SHA256 与版本标签，不在服务器保存 GitHub 管理凭据。
 
 部署脚本阻止本服务的新 POST，等待任务结束，备份配置、账号和 SQLite，更新单个容器。
 健康检查失败自动恢复原镜像配置。发布记录写入 `media-deployment.json`。

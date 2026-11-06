@@ -3,6 +3,7 @@
 import datetime
 import fcntl
 import gzip
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -49,7 +50,7 @@ def main():
     args = shlex.split(os.environ.get('SSH_ORIGINAL_COMMAND', ''))
     if len(args) != 3 or args[0] != 'deploy' or not re.fullmatch('[0-9a-f]{40}', args[1]) or not re.fullmatch('sha256:[0-9a-f]{64}', args[2]):
         raise RuntimeError('Expected deploy REVISION IMAGE_ID')
-    revision, digest = args[1:]
+    revision, archive_digest = args[1:]
     os.umask(0o077)
     lock = open(ROOT / '.deploy.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -59,9 +60,14 @@ def main():
     archive = release / 'image.tar'
     with gzip.GzipFile(fileobj=sys.stdin.buffer) as source, open(archive, 'wb') as dest:
         shutil.copyfileobj(source, dest)
+    with open(archive, 'rb') as source:
+        if 'sha256:' + hashlib.file_digest(source, 'sha256').hexdigest() != archive_digest:
+            raise RuntimeError('Transferred image archive checksum mismatch')
     run('docker', 'load', '-i', str(archive))
-    if run('docker', 'image', 'inspect', image, '--format', '{{.Id}}').strip() != digest:
-        raise RuntimeError('Loaded image does not match verified image ID')
+    digest = run('docker', 'image', 'inspect', image, '--format', '{{.Id}}').strip()
+    metadata = json.loads(run('docker', 'image', 'inspect', image))[0]
+    if metadata['Config']['Labels'].get('org.opencontainers.image.revision') != revision:
+        raise RuntimeError('Loaded image revision label mismatch')
     archive.unlink()
     compose = ROOT / 'docker-compose.yml'
     old_compose = compose.read_text()
@@ -158,7 +164,7 @@ def main():
                 raise RuntimeError('Durable media API is unavailable')
         if not (ROOT / 'data/runtime/media-tasks.db').exists():
             raise RuntimeError('Durable media database was not created')
-        manifest = {'revision': revision, 'image': image, 'image_id': digest, 'domain': 'aistudio.aicodeme.xyz', 'backup': str(backup), 'deployed_at': stamp}
+        manifest = {'revision': revision, 'image': image, 'image_id': digest, 'archive_sha256': archive_digest, 'domain': 'aistudio.aicodeme.xyz', 'backup': str(backup), 'deployed_at': stamp}
         write(ROOT / 'media-deployment.json', json.dumps(manifest, indent=2) + '\n')
         print(json.dumps(manifest))
     except Exception:
