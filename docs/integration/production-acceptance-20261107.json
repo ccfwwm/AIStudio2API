@@ -1,0 +1,190 @@
+{
+  "verified_at": "2026-11-07 Asia/Shanghai",
+  "scope": "AIStudio2API native async and sub2api configuration only",
+  "tasks": [
+    {
+      "label": "sub-flash-4k",
+      "task_id": "mt_9402fdfd-e98f-4d59-8219-b71850e44cba",
+      "upstream_id": "img_UN5ZL6AGU2UBBA3AQOJ7WT3P2W",
+      "model": "gemini-3.1-flash-image",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/images/2026/11/06/img_UN5ZL6AGU2UBBA3AQOJ7WT3P2W.jpg",
+      "idempotent": true,
+      "submit_seconds": 0.472,
+      "sha256": "b7286a8c05dc79c7650445c5edabed9cb609de859a4648060474cda205dcd62f",
+      "bytes": 8287791,
+      "mime": "image/jpeg",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "0.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "0.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "0.20000000"
+        }
+      ],
+      "dimensions": [
+        4096,
+        4096
+      ]
+    },
+    {
+      "label": "sub-pro-edit",
+      "task_id": "mt_5cac8478-cc77-4fd6-993d-863bba4b8975",
+      "upstream_id": "img_WCHZ5F3RJ6M4TYQSKAOERE2D4B",
+      "model": "gemini-3-pro-image",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/images/2026/11/06/img_WCHZ5F3RJ6M4TYQSKAOERE2D4B.jpg",
+      "idempotent": true,
+      "submit_seconds": 0.635,
+      "sha256": "3508f05d3abe5999f38dac2f0794ccea01776d4ce31f5900d94a563bf3a76ec0",
+      "bytes": 473406,
+      "mime": "image/jpeg",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "0.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "0.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "0.20000000"
+        }
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ]
+    },
+    {
+      "label": "sub-video-reference",
+      "task_id": "mt_67e84b91-1a17-435e-b377-584e7f8efd43",
+      "upstream_id": "vid_HTOK6UPRYCDIH3OZY23HCQ24M6",
+      "model": "gemini-omni-1.1-flash",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/videos/2026/11/06/vid_HTOK6UPRYCDIH3OZY23HCQ24M6.mp4",
+      "idempotent": true,
+      "submit_seconds": 0.791,
+      "sha256": "44c59b8e5dbf6389cae1732ac4ee15904d9d2453a289c0e817545893ffc43ec4",
+      "bytes": 1471626,
+      "mime": "video/mp4",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "1.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "1.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "1.20000000"
+        }
+      ],
+      "dimensions": [
+        1280,
+        720
+      ],
+      "duration": "3.000000"
+    }
+  ],
+  "deployment": {
+    "revision": "e5f22c1a380913a0a1e45637ed4eb932ae531641",
+    "image": "ghcr.io/ccfwwm/aistudio2api:sha-e5f22c1a380913a0a1e45637ed4eb932ae531641",
+    "image_id": "sha256:e3de2759a4ee055c698dff4c44ea378cd3405749f34948e91c005b24e3c877ca",
+    "archive_sha256": "fc108e0abfd77167d893ca18e8433290330459192ef525422a13250208284412",
+    "workflow": "https://github.com/ccfwwm/AIStudio2API/actions/runs/42258335073",
+    "workflow_conclusion": "success",
+    "public_health": 200,
+    "unchanged_other_running_containers": 39
+  },
+  "browser": {
+    "image": {
+      "copy_matches": true,
+      "restored_tasks": 2,
+      "config_delay_ms": 2500,
+      "download_bytes": 532159,
+      "images": [
+        {
+          "src": "https://cdnimage.aicodeme.cn/aistudio2api/images/2026/11/06/img_6GFVQJPOXQ52INWVNXMNNR6KMW.jpg",
+          "width": 1024,
+          "height": 1024
+        },
+        {
+          "src": "https://cdnimage.aicodeme.cn/aistudio2api/images/2026/11/06/img_SMWTQKBIJEKUCI2AVRL3GKZYN4.jpg",
+          "width": 1024,
+          "height": 1024
+        }
+      ],
+      "page_errors": [],
+      "cdn_credential_leaks": 0
+    },
+    "video": {
+      "src": "https://cdnimage.aicodeme.cn/aistudio2api/videos/2026/11/06/vid_6NEQSCONNUZUYVW7KJ5RXN6LAT.mp4",
+      "width": 1280,
+      "height": 720,
+      "duration": 3.029333,
+      "played": true,
+      "seekTime": 1.5,
+      "copy_matches": true,
+      "native_controls": true,
+      "expiry_displayed": true,
+      "download_bytes": 1487881,
+      "restored_url": "https://cdnimage.aicodeme.cn/aistudio2api/videos/2026/11/06/vid_6NEQSCONNUZUYVW7KJ5RXN6LAT.mp4",
+      "page_errors": [],
+      "cdn_credential_leaks": 0
+    },
+    "parameters": {
+      "duration": [
+        "3s",
+        "4s",
+        "5s",
+        "6s",
+        "7s",
+        "8s",
+        "9s",
+        "10s"
+      ],
+      "resolution": [
+        "360p",
+        "720p",
+        "1080p",
+        "4k"
+      ],
+      "aspect_ratio": [
+        "16:9",
+        "9:16"
+      ]
+    }
+  }
+}
