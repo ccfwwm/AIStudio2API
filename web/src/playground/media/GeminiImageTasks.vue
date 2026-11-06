@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
-import { apiKey, failureText } from '../request'
+import { failureText } from '../request'
 import { modelMatches } from '../catalog'
 import { downloadMedia, getMediaTask, readImage, submitImageTask, type MediaTask } from './api'
 import MediaURL from './MediaURL.vue'
@@ -57,26 +57,43 @@ async function refresh(): Promise<void> {
     }
   }
 }
-onMounted(async () => {
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(apiKey()))
-  storageKey =
-    'aistudio-image-tasks-' +
-    Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('')
-  try {
-    const ids: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]')
-    if (Array.isArray(ids)) {
-      for (const id of ids.slice(0, 100)) {
-        if (typeof id !== 'string' || !id.startsWith('img_')) continue
-        try {
-          tasks.value.push(await getMediaTask(id))
-        } catch {
-          /* Old task IDs can outlive a restored database. */
+// Configuration and service status load independently on a hard refresh.
+// Wait for the configured key before choosing its task history or authenticating queries.
+watch(
+  () => catalog.config.value?.proxy_api_key,
+  async (configuredKey, _previous, onCleanup) => {
+    if (configuredKey === undefined) return
+    let active = true
+    onCleanup(() => (active = false))
+    storageKey = ''
+    tasks.value = []
+    const key = configuredKey.split(',')[0]!.trim()
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))
+    if (!active) return
+    storageKey =
+      'aistudio-image-tasks-' +
+      Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('')
+    try {
+      const ids: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]')
+      if (Array.isArray(ids)) {
+        for (const id of ids.slice(0, 100)) {
+          if (typeof id !== 'string' || !id.startsWith('img_')) continue
+          try {
+            const task = await getMediaTask(id)
+            if (!active) return
+            tasks.value.push(task)
+          } catch {
+            /* Old task IDs can outlive a restored database. */
+          }
         }
       }
+    } catch {
+      if (active) message.value = '无法恢复本地任务记录'
     }
-  } catch {
-    message.value = '无法恢复本地任务记录'
-  }
+  },
+  { immediate: true },
+)
+onMounted(() => {
   timer = setInterval(() => void refresh(), 5000)
 })
 onUnmounted(() => clearInterval(timer))
@@ -96,7 +113,7 @@ async function addImages(event: Event): Promise<void> {
   images.value = result
 }
 async function run(): Promise<void> {
-  if (busy.value || !model.value || !prompt.value.trim()) return
+  if (!storageKey || busy.value || !model.value || !prompt.value.trim()) return
   busy.value = true
   message.value = ''
   try {
@@ -123,10 +140,16 @@ async function run(): Promise<void> {
 }
 async function download(task: MediaTask, result = false): Promise<void> {
   const path = `/v1/images/tasks/${encodeURIComponent(task.id)}/${result ? 'result' : 'content'}`
-  const url = URL.createObjectURL(await downloadMedia(path))
+  const blob = await downloadMedia(path)
+  const url = URL.createObjectURL(blob)
+  const extensions: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+  }
   const link = document.createElement('a')
   link.href = url
-  link.download = task.id + (result ? '.json' : '.png')
+  link.download = `${task.id}.${result ? 'json' : (extensions[blob.type] ?? 'bin')}`
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
