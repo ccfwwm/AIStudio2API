@@ -133,6 +133,23 @@ def main():
             time.sleep(2)
         if not healthy:
             raise RuntimeError('Updated service failed health verification')
+        # HTTP readiness precedes account runtime initialization. Reauthenticate
+        # after restart and wait for a usable account before checking media APIs.
+        cookies = http.cookiejar.CookieJar()
+        client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+        ready = False
+        for _ in range(90):
+            try:
+                if cfg.get('ADMIN_AUTH_ENABLED', 'false').lower() == 'true':
+                    request('/api/auth/login', {'username': cfg.get('ADMIN_USERNAME', 'admin'), 'password': cfg['ADMIN_PASSWORD']})
+                if request('/api/status').get('ready'):
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(2)
+        if not ready:
+            raise RuntimeError('Updated account runtime failed readiness verification')
         # Check the actual API and durable database, not just the container state.
         current = envfile(settings)
         req = urllib.request.Request(base + '/v1/videos', headers={'Authorization': 'Bearer ' + current['PROXY_API_KEY'].split(',')[0]})
