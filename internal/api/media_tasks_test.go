@@ -22,8 +22,45 @@ type taskCatalog struct{}
 func (taskCatalog) Models(context.Context) ([]aistudio.Model, error) {
 	return []aistudio.Model{
 		{ID: "gemini-3-pro-image", Capabilities: map[string]bool{"image_route": true}, CapabilityOptions: map[string][]string{"image_output_resolutions": {"1K", "2K", "4K"}, "image_aspect_ratios": {"1:1", "16:9"}}},
-		{ID: "gemini-omni-1.1-flash", Methods: []string{"generateContent"}, CapabilityOptions: map[string][]string{"video_output_resolutions": {"360p", "720p", "1080p", "4k"}, "video_aspect_ratios": {"16:9", "9:16"}, "video_tasks": {"text_to_video", "image_to_video", "reference_to_video"}}},
+		{ID: "gemini-omni-1.1-flash", Methods: []string{"generateContent"}, CapabilityOptions: map[string][]string{"video_output_resolutions": {"360p", "720p", "1080p", "4k"}, "video_aspect_ratios": {"16:9", "9:16"}, "video_duration_range": {"min=3", "max=10", "step=1", "default=4"}, "video_tasks": {"text_to_video", "image_to_video", "reference_to_video"}}},
 	}, nil
+}
+
+func TestVideoImageRolesSelectTheActualUpstreamTask(t *testing.T) {
+	for _, tc := range []struct {
+		requested, role, want string
+		count                 int
+		valid                 bool
+	}{
+		{"", "", "text_to_video", 0, true},
+		{"", "", "image_to_video", 1, true},
+		{"", "first_frame", "image_to_video", 1, true},
+		{"", "reference", "reference_to_video", 1, true},
+		{"", "reference", "reference_to_video", 2, true},
+		{"image_to_video", "reference", "", 1, false},
+		{"reference_to_video", "first_frame", "", 1, false},
+		{"text_to_video", "", "", 1, false},
+	} {
+		refs := []json.RawMessage{}
+		if tc.role != "" {
+			refs = append(refs, json.RawMessage(`{"role":"`+tc.role+`"}`))
+		}
+		got, err := videoInputTask(tc.requested, refs, tc.count)
+		if (err == nil) != tc.valid || got != tc.want {
+			t.Fatalf("%+v: %s %v", tc, got, err)
+		}
+	}
+}
+
+func TestVideoDurationUsesModelCatalog(t *testing.T) {
+	options := map[string][]string{"video_durations_seconds": {"4", "6", "8"}}
+	if validateVideoDuration(6, options) != nil || validateVideoDuration(3, options) == nil {
+		t.Fatal("discrete duration capabilities ignored")
+	}
+	options = map[string][]string{"video_duration_range": {"min=5", "max=15", "step=2"}}
+	if validateVideoDuration(15, options) != nil || validateVideoDuration(6, options) == nil {
+		t.Fatal("duration range or step ignored")
+	}
 }
 func (taskCatalog) CountTokens(context.Context, aistudio.TokenCountRequest) (aistudio.TokenCount, error) {
 	return aistudio.TokenCount{}, nil

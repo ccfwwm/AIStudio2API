@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -474,16 +475,47 @@ func (s *server) handleOpenAIVideoList(w http.ResponseWriter, r *http.Request) {
 			s.mediaTaskError(w, err)
 			return
 		}
-		page, more, err := openAIListPage(r.URL.Query(), tasks, func(t mediatask.Task) string { return t.ID }, listLimits{fallback: 20, min: 0, max: 100})
+		type listedVideo struct {
+			id      string
+			created int64
+			body    any
+		}
+		items := make([]listedVideo, 0, len(tasks))
+		for _, t := range tasks {
+			items = append(items, listedVideo{t.ID, t.CreatedAt, s.config.MediaTasks.Decorate(t)})
+		}
+		if service, ok := s.service.(aistudio.VideoService); ok {
+			operations, e := service.ListVideos(r.Context())
+			if e != nil {
+				writeOpenAIVideoError(w, r, e)
+				return
+			}
+			for _, operation := range operations {
+				polled, e := service.GetGenerateVideoOperation(r.Context(), operation.ID)
+				if e != nil {
+					writeOpenAIVideoError(w, r, e)
+					return
+				}
+				items = append(items, listedVideo{operation.ID, operation.CreatedAt.Unix(), openAIVideoObject(polled)})
+			}
+		}
+		slices.SortFunc(items, func(a, b listedVideo) int {
+			return cmp.Or(cmp.Compare(b.created, a.created), strings.Compare(a.id, b.id))
+		})
+		page, more, err := openAIListPage(r.URL.Query(), items, func(t listedVideo) string { return t.id }, listLimits{fallback: 20, min: 0, max: 100})
 		if err != nil {
 			writeOpenAIError(w, 400, "invalid_request", err.Error())
 			return
 		}
-		data := []mediatask.Task{}
+		data := []any{}
 		for _, t := range page {
-			data = append(data, s.config.MediaTasks.Decorate(t))
+			data = append(data, t.body)
 		}
-		writeJSON(w, 200, map[string]any{"object": "list", "data": data, "has_more": more})
+		body := map[string]any{"object": "list", "data": data, "has_more": more, "first_id": nil, "last_id": nil}
+		if len(page) > 0 {
+			body["first_id"], body["last_id"] = page[0].id, page[len(page)-1].id
+		}
+		writeJSON(w, 200, body)
 		return
 	}
 	service, ok := s.service.(aistudio.VideoService)

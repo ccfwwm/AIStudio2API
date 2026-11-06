@@ -29,6 +29,9 @@ type Generated struct {
 	Result json.RawMessage
 }
 type Execute func(context.Context, Task, []byte) (Generated, error)
+
+var ErrUncertain = errors.New("upstream generation outcome is uncertain")
+
 type Engine struct {
 	*Store
 	objects              ObjectStore
@@ -166,7 +169,7 @@ func (e *Engine) process(parent context.Context, t Task) {
 		if err != nil {
 			status := "failed"
 			code := "generation_failed"
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, ErrUncertain) {
 				status = "unknown"
 				code = "generation_interrupted"
 			}

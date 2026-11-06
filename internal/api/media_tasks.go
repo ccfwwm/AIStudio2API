@@ -114,6 +114,9 @@ func (s *server) executeMediaTask(ctx context.Context, t mediatask.Task, payload
 	}
 	result, err := consumeEvents(ctx, events)
 	if err != nil {
+		if errors.Is(err, errIncompleteStream) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return mediatask.Generated{}, fmt.Errorf("%w: %w", mediatask.ErrUncertain, err)
+		}
 		return mediatask.Generated{}, err
 	}
 	var media []aistudio.Blob
@@ -488,9 +491,8 @@ func (s *server) validateMediaModel(ctx context.Context, g *aistudio.GenerateReq
 	if err = check(c.AspectRatio, "video_aspect_ratios"); err != nil {
 		return err
 	}
-	// Omni 1.1 is the initially verified integration target. Never snap a requested duration.
-	if c.DurationSeconds < 3 || c.DurationSeconds > 10 {
-		return errors.New("video duration must be an integer from 3 to 10 seconds")
+	if err = validateVideoDuration(c.DurationSeconds, model.CapabilityOptions); err != nil {
+		return err
 	}
 	if c.Task != "" {
 		if err = check(c.Task, "video_tasks"); err != nil {
@@ -498,6 +500,62 @@ func (s *server) validateMediaModel(ctx context.Context, g *aistudio.GenerateReq
 		}
 	}
 	return nil
+}
+
+func validateVideoDuration(seconds int64, options map[string][]string) error {
+	if seconds <= 0 {
+		return errors.New("video duration must be a positive integer")
+	}
+	if values := options["video_durations_seconds"]; len(values) > 0 && !slices.Contains(values, strconv.FormatInt(seconds, 10)) {
+		return errors.New("video duration is not supported by this model")
+	}
+	bounds := map[string]int64{}
+	for _, value := range options["video_duration_range"] {
+		name, raw, ok := strings.Cut(value, "=")
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if ok && err == nil {
+			bounds[name] = n
+		}
+	}
+	if min, ok := bounds["min"]; ok && seconds < min {
+		return errors.New("video duration is below this model's minimum")
+	}
+	if max, ok := bounds["max"]; ok && seconds > max {
+		return errors.New("video duration exceeds this model's maximum")
+	}
+	if step := bounds["step"]; step > 0 && (seconds-bounds["min"])%step != 0 {
+		return errors.New("video duration does not match this model's duration step")
+	}
+	if len(options["video_durations_seconds"]) == 0 && len(bounds) == 0 {
+		return errors.New("model duration capabilities are unavailable")
+	}
+	return nil
+}
+
+func videoInputTask(requested string, refs []json.RawMessage, count int) (string, error) {
+	role := ""
+	for _, raw := range refs {
+		var obj struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &obj) == nil && obj.Role != "" {
+			role = obj.Role
+		}
+	}
+	inferred := "text_to_video"
+	if count > 0 {
+		inferred = "reference_to_video"
+		if count == 1 && role != "reference" {
+			inferred = "image_to_video"
+		}
+	}
+	if requested == "" {
+		return inferred, nil
+	}
+	if requested == "text_to_video" && count > 0 || requested == "image_to_video" && count != 1 || requested == "reference_to_video" && count == 0 || role == "reference" && requested != "reference_to_video" || role == "first_frame" && requested != "image_to_video" {
+		return "", errors.New("video task conflicts with input images or their roles")
+	}
+	return requested, nil
 }
 
 func (s *server) handleDurableVideoCreate(w http.ResponseWriter, r *http.Request) {
@@ -526,8 +584,8 @@ func (s *server) handleDurableVideoCreate(w http.ResponseWriter, r *http.Request
 	duration := int64(4)
 	if seconds != "" {
 		duration, err = strconv.ParseInt(seconds, 10, 64)
-		if err != nil || duration < 3 || duration > 10 {
-			writeOpenAIError(w, 400, "invalid_request", "duration/seconds must be an integer from 3 to 10")
+		if err != nil || duration <= 0 {
+			writeOpenAIError(w, 400, "invalid_request", "duration/seconds must be a positive integer")
 			return
 		}
 	}
@@ -572,14 +630,9 @@ func (s *server) handleDurableVideoCreate(w http.ResponseWriter, r *http.Request
 		}
 		ratio, resolution = a, b
 	}
-	task := input.Task
-	if task == "" && len(parts) == 1 {
-		task = "image_to_video"
-	} else if task == "" && len(parts) > 1 {
-		task = "reference_to_video"
-	}
-	if task == "text_to_video" && len(parts) > 0 || task == "image_to_video" && len(parts) != 1 || task == "reference_to_video" && len(parts) == 0 {
-		writeOpenAIError(w, 400, "invalid_request", "video task conflicts with input images")
+	task, err := videoInputTask(input.Task, input.Images, len(parts))
+	if err != nil {
+		writeOpenAIError(w, 400, "invalid_request", err.Error())
 		return
 	}
 	g := aistudio.GenerateRequest{Model: input.Model, Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: append(parts, aistudio.Part{Text: input.Prompt})}}, Config: aistudio.GenerationConfig{HideThinking: true, VideoConfig: &aistudio.VideoConfig{DurationSeconds: duration, AspectRatio: ratio, Resolution: resolution, Task: task}}}
