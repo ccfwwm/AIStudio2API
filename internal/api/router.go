@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/mediatask"
 )
 
 // Config 定义公开 API 服务配置
 type Config struct {
+	MediaTasks       *mediatask.Engine
 	APIKey           string
 	Admin            AdminService
 	AdminAuthEnabled bool
@@ -106,6 +108,11 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("GET /v1/files/{file}/content", s.handleFileContent)
 	public.HandleFunc("DELETE /v1/files/{file}", s.handleFileDelete)
 	public.HandleFunc("POST /v1/images/generations", s.handleOpenAIImages)
+	public.HandleFunc("POST /v1/images/tasks", s.handleImageTaskCreate)
+	public.HandleFunc("GET /v1/images/tasks/{task}", s.handleMediaTaskGet)
+	public.HandleFunc("GET /v1/images/tasks/{task}/result", s.handleMediaTaskResult)
+	public.HandleFunc("GET /v1/images/tasks/{task}/content", s.handleMediaTaskContent)
+	public.HandleFunc("GET /v1/media/tasks/by-idempotency/{key}", s.handleMediaTaskRecover)
 	public.HandleFunc("POST /v1/images/edits", s.handleOpenAIImageEdits)
 	public.HandleFunc("POST /v1/audio/speech", s.handleOpenAISpeech)
 	public.HandleFunc("POST /v1/audio/transcriptions", s.handleOpenAITranscription)

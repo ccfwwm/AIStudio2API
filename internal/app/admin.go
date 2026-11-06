@@ -95,14 +95,15 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 	state := admin.service.State()
 	running := state == "RUNNING"
 	status := api.AdminStatus{
-		State:          state,
-		Running:        running,
-		Ready:          running && counts.Ready+counts.Busy > 0,
-		Version:        buildVersion(),
-		ActiveRequests: admin.requests.count(),
-		Accounts:       counts,
-		Camoufox:       api.AdminCamoufox{Ready: camoufoxnative.Installed()},
-		ChromeImport:   chromeauth.Supported,
+		MediaTasksEnabled: admin.config.R2Endpoint != "",
+		State:             state,
+		Running:           running,
+		Ready:             running && counts.Ready+counts.Busy > 0,
+		Version:           buildVersion(),
+		ActiveRequests:    admin.requests.count(),
+		Accounts:          counts,
+		Camoufox:          api.AdminCamoufox{Ready: camoufoxnative.Installed()},
+		ChromeImport:      chromeauth.Supported,
 	}
 	if download, ok := camoufoxnative.DownloadProgress(); ok {
 		status.Camoufox.Download = &download
@@ -895,6 +896,9 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		return api.RuntimeConfig{}, invalidConfigError(fmt.Errorf("REQUEST_TIMEOUT 无效: %w", err))
 	}
 	cfg := config.Config{
+		R2Endpoint: saved.R2Endpoint, R2Bucket: saved.R2Bucket, R2Region: saved.R2Region,
+		R2AccessKeyID: saved.R2AccessKeyID, R2SecretAccessKey: saved.R2SecretAccessKey, R2PublicBaseURL: saved.R2PublicBaseURL,
+		MediaTaskWorkers: saved.MediaTaskWorkers, MediaRetentionDays: saved.MediaRetentionDays,
 		AutoStart:      value.AutoStart,
 		RequestBodyLog: value.RequestBodyLog,
 		LogFile:        value.LogFile, LogMaxTotalMB: value.LogMaxTotalMB,

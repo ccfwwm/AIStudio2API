@@ -8,8 +8,16 @@ import { pageKindOf } from './kinds'
 
 const PlaygroundPage = defineAsyncComponent(() => import('../PlaygroundPage.vue').then(afterTask))
 const ImagenPage = defineAsyncComponent(() => import('./ImagenPage.vue').then(afterTask))
+const GeminiImageTasks = defineAsyncComponent(() =>
+  import('./GeminiImageTasks.vue').then(afterTask),
+)
 const route = useRoute()
 const store = useConsole()
+const asyncImages = computed(() => {
+  if (!store.status.value?.media_tasks_enabled) return false
+  const requested = typeof route.query.model === 'string' ? route.query.model : ''
+  return requested === '' || /gemini-3(?:\.1-flash|-pro)-image/.test(requested)
+})
 
 // imagen 与官网图片页一致：地址中的模型为 Imagen 模型，或没有指定模型且目录中有 Imagen 模型时显示 Imagen 页，其余为 Nano Banana 对话
 const imagen = computed(() => {
@@ -23,6 +31,7 @@ const imagen = computed(() => {
 </script>
 
 <template>
-  <ImagenPage v-if="imagen" />
+  <GeminiImageTasks v-if="asyncImages" />
+  <ImagenPage v-else-if="imagen" />
   <PlaygroundPage v-else />
 </template>

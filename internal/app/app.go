@@ -20,6 +20,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
+	"github.com/Mag1cFall/AIStudio2API/internal/mediatask"
 	"github.com/Mag1cFall/AIStudio2API/internal/promptdb"
 	"github.com/Mag1cFall/AIStudio2API/internal/requestdb"
 	"github.com/Mag1cFall/AIStudio2API/internal/setup"
@@ -242,8 +243,22 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 		manager.requests.log("service", "WARN", fmt.Sprintf("预览端口不可用，改用空闲端口 | 配置=%s | 地址=%s", cfg.PreviewListenAddr, previewListener.Addr()))
 	}
 	manager.previewAddress = previewListener.Addr().String()
+	var mediaTasks *mediatask.Engine
+	if cfg.R2Endpoint != "" {
+		objects, openErr := mediatask.NewR2(cfg.R2Endpoint, cfg.R2Bucket, cfg.R2Region, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2PublicBaseURL)
+		if openErr == nil {
+			mediaTasks, openErr = api.StartMediaTasks(ctx, manager, cfg.ProxyAPIKey, "runtime", objects, cfg.MediaTaskWorkers, cfg.MediaRetentionDays, cfg.RequestTimeout)
+		}
+		if openErr != nil {
+			listener.Close()
+			previewListener.Close()
+			return false, fmt.Errorf("open media tasks: %w", openErr)
+		}
+		defer mediaTasks.Close()
+	}
 	apiHandler := api.NewHandler(manager, api.Config{
-		APIKey: cfg.ProxyAPIKey, Admin: manager, Ledger: manager.ledger, Prompts: manager.prompts, Updates: updater,
+		MediaTasks: mediaTasks,
+		APIKey:     cfg.ProxyAPIKey, Admin: manager, Ledger: manager.ledger, Prompts: manager.prompts, Updates: updater,
 		AdminAuthEnabled: cfg.AdminAuthEnabled, AdminUsername: cfg.AdminUsername, AdminPassword: cfg.AdminPassword,
 		AdminSessionPath: filepath.Join("runtime", "admin-sessions.json"),
 		MediaDir:         filepath.Join("runtime", "media"), MediaLimit: mediaLimit, MediaLinks: manager.mediaLinks,

@@ -29,6 +29,8 @@ const (
 )
 
 var configKeys = [...]string{
+	"R2_ENDPOINT", "R2_BUCKET", "R2_REGION", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_PUBLIC_BASE_URL",
+	"MEDIA_TASK_WORKERS", "MEDIA_RETENTION_DAYS",
 	"AISTUDIO_AUTH_STATES",
 	"LISTEN_ADDR",
 	"PREVIEW_LISTEN_ADDR",
@@ -103,6 +105,14 @@ const DefaultContinuationPrompt = "Continue the assistant response after the fol
 
 // Config 保存服务的全局配置
 type Config struct {
+	R2Endpoint             string
+	R2Bucket               string
+	R2Region               string
+	R2AccessKeyID          string
+	R2SecretAccessKey      string
+	R2PublicBaseURL        string
+	MediaTaskWorkers       int
+	MediaRetentionDays     int
 	AutoStart              bool
 	RequestBodyLog         bool
 	LogFile                bool
@@ -161,6 +171,7 @@ func defaultsFor(backend string) Config {
 // Default 返回可直接启动的默认配置
 func Default() Config {
 	return Config{
+		R2Region: "auto", MediaTaskWorkers: 1, MediaRetentionDays: 15,
 		AdminUsername:          "admin",
 		LogFile:                true,
 		LogMaxTotalMB:          500,
@@ -195,7 +206,7 @@ type InvalidValue struct {
 }
 
 // secretKeys 是取值可能含凭据的配置键，无效时不记录原值
-var secretKeys = []string{"PROXY", "PROXY_API_KEY", "API_KEY_ACCOUNTS", "ADMIN_PASSWORD"}
+var secretKeys = []string{"PROXY", "PROXY_API_KEY", "API_KEY_ACCOUNTS", "ADMIN_PASSWORD", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"}
 
 // invalidValue 返回无效配置项的记录，凭据键不带原值
 func invalidValue(key, value string, err error) InvalidValue {
@@ -207,6 +218,14 @@ func invalidValue(key, value string, err error) InvalidValue {
 
 // configSetters 把每个配置键的文本值解析到 Config
 var configSetters = map[string]func(*Config, string) error{
+	"R2_ENDPOINT":              textSetter(func(c *Config) *string { return &c.R2Endpoint }, strings.TrimSpace),
+	"R2_BUCKET":                textSetter(func(c *Config) *string { return &c.R2Bucket }, strings.TrimSpace),
+	"R2_REGION":                textSetter(func(c *Config) *string { return &c.R2Region }, strings.TrimSpace),
+	"R2_ACCESS_KEY_ID":         textSetter(func(c *Config) *string { return &c.R2AccessKeyID }, strings.TrimSpace),
+	"R2_SECRET_ACCESS_KEY":     textSetter(func(c *Config) *string { return &c.R2SecretAccessKey }, strings.TrimSpace),
+	"R2_PUBLIC_BASE_URL":       textSetter(func(c *Config) *string { return &c.R2PublicBaseURL }, strings.TrimSpace),
+	"MEDIA_TASK_WORKERS":       intSetter("MEDIA_TASK_WORKERS", func(c *Config) *int { return &c.MediaTaskWorkers }),
+	"MEDIA_RETENTION_DAYS":     intSetter("MEDIA_RETENTION_DAYS", func(c *Config) *int { return &c.MediaRetentionDays }),
 	"AUTO_START":               boolSetter("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
 	"REQUEST_BODY_LOG":         boolSetter("REQUEST_BODY_LOG", func(c *Config) *bool { return &c.RequestBodyLog }),
 	"LOG_FILE":                 boolSetter("LOG_FILE", func(c *Config) *bool { return &c.LogFile }),
@@ -547,6 +566,9 @@ func (c Config) KeepEnvironment(saved Config) Config {
 // envValues 返回每个配置键在 .env 中的文本值
 func (c Config) envValues() map[string]string {
 	return map[string]string{
+		"R2_ENDPOINT": c.R2Endpoint, "R2_BUCKET": c.R2Bucket, "R2_REGION": c.R2Region,
+		"R2_ACCESS_KEY_ID": c.R2AccessKeyID, "R2_SECRET_ACCESS_KEY": c.R2SecretAccessKey, "R2_PUBLIC_BASE_URL": c.R2PublicBaseURL,
+		"MEDIA_TASK_WORKERS": strconv.Itoa(c.MediaTaskWorkers), "MEDIA_RETENTION_DAYS": strconv.Itoa(c.MediaRetentionDays),
 		"AUTO_START":               strconv.FormatBool(c.AutoStart),
 		"REQUEST_BODY_LOG":         strconv.FormatBool(c.RequestBodyLog),
 		"LOG_FILE":                 strconv.FormatBool(c.LogFile),
@@ -648,6 +670,9 @@ func appendEnv(path, key, value string) error {
 
 // Validate 校验配置值是否能用于服务启动
 func (c Config) Validate() error {
+	if c.MediaTaskWorkers < 1 || c.MediaTaskWorkers > 32 || c.MediaRetentionDays < 1 || c.MediaRetentionDays > 3650 {
+		return fmt.Errorf("MEDIA_TASK_WORKERS must be 1..32 and MEDIA_RETENTION_DAYS must be 1..3650")
+	}
 	if c.AdminAuthEnabled && (strings.TrimSpace(c.AdminUsername) == "" || strings.TrimSpace(c.AdminPassword) == "") {
 		return fmt.Errorf("开启管理登录需要 ADMIN_USERNAME 与 ADMIN_PASSWORD")
 	}

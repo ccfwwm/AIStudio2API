@@ -142,6 +142,7 @@ interface AccountCounters {
 }
 
 export interface ServiceStatus {
+  media_tasks_enabled?: boolean
   state: 'STOPPED' | 'LAUNCHING' | 'RUNNING'
   running: boolean
   ready: boolean
