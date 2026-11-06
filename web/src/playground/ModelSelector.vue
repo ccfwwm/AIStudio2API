@@ -9,7 +9,7 @@ import UiIcon from '@/playground/ui/UiIcon.vue'
 import UiSlidingPanel from '@/playground/ui/UiSlidingPanel.vue'
 import ModelRow from './ModelRow.vue'
 import { categoryLabels, categoryOrder, hasCategory, hasCode, type ModelCategory } from './catalog'
-import { pageKindOf, pageRoutes, unsavedKinds } from './media/kinds'
+import { pageKindOf, pageRoutes, supportsVideo, unsavedKinds } from './media/kinds'
 import {
   agentModelID,
   modelChoice,
@@ -91,7 +91,7 @@ function switchPage(model: Model): void {
 function choose(model: Model): void {
   const current = choice.value!
   open.value = false
-  if (pageKindOf(model) === current.kind) {
+  if (pageKindOf(model) === current.kind || (current.kind === 'video' && supportsVideo(model))) {
     current.select(model)
     return
   }

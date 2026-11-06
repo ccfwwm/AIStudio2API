@@ -28,3 +28,8 @@ export function pageKindOf(model: Model | undefined): PageKind {
   if (model.methods.includes('bidiGenerateMusic')) return 'music'
   return 'chat'
 }
+
+// Omni keeps its chat route while also offering video generation in its catalog options.
+export function supportsVideo(model: Model): boolean {
+  return pageKindOf(model) === 'video' || (model.capability_options?.video_tasks?.length ?? 0) > 0
+}

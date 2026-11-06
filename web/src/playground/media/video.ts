@@ -9,7 +9,7 @@ import { failureText } from '../request'
 import { newTurnID } from '../session'
 import { createOpenAIVideo, createVideo, waitOpenAIVideo, waitVideo, type InlineImage } from './api'
 import { modelMatches } from '../catalog'
-import { pageKindOf } from './kinds'
+import { supportsVideo } from './kinds'
 import { requestTitle } from '../title'
 
 // VideoProtocol 是视频页发送请求使用的公开协议
@@ -80,7 +80,7 @@ const resolutionOrder = ['360p', '720p', '1080p', '4k']
 
 // models 返回实时目录中的视频模型
 function models(): Model[] {
-  return useConsole().models.value.filter((model) => pageKindOf(model) === 'video')
+  return useConsole().models.value.filter(supportsVideo)
 }
 
 // optionList 读取模型的视频选项
