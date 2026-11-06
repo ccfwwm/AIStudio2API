@@ -141,7 +141,7 @@ func (s *Store) Submit(ctx context.Context, owner, idem, kind, model string, pay
 		return Task{}, err
 	}
 	t, err := s.ByIdempotency(ctx, owner, idem)
-	if err != nil || t.ID != id {
+	if err == nil && t.ID != id {
 		os.Remove(s.path(id, ".request"))
 	}
 	if err == nil && t.Hash != hash {
@@ -154,8 +154,10 @@ const columns = `id,owner,idem,hash,kind,model,status,stage,created,completed,ex
 
 func scan(row interface{ Scan(...any) error }) (Task, error) {
 	var t Task
+	var result []byte
 	var code, message string
-	err := row.Scan(&t.ID, &t.Owner, &t.Idempotency, &t.Hash, &t.Kind, &t.Model, &t.Status, &t.Stage, &t.CreatedAt, &t.CompletedAt, &t.ExpiresAt, &t.Key, &t.MIME, &t.Size, &t.SHA, &t.Result, &code, &message)
+	err := row.Scan(&t.ID, &t.Owner, &t.Idempotency, &t.Hash, &t.Kind, &t.Model, &t.Status, &t.Stage, &t.CreatedAt, &t.CompletedAt, &t.ExpiresAt, &t.Key, &t.MIME, &t.Size, &t.SHA, &result, &code, &message)
+	t.Result = json.RawMessage(result)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}

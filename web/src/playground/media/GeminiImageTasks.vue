@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { apiKey, failureText } from '../request'
+import { modelMatches } from '../catalog'
 import { downloadMedia, getMediaTask, readImage, submitImageTask, type MediaTask } from './api'
 import MediaURL from './MediaURL.vue'
 
@@ -13,6 +14,15 @@ const models = computed(() =>
 )
 const selected = ref(typeof route.query.model === 'string' ? route.query.model : '')
 const model = computed(() => models.value.find((m) => m.id === selected.value) ?? models.value[0])
+watch(
+  [models, () => route.query.model],
+  () => {
+    const requested = typeof route.query.model === 'string' ? route.query.model : selected.value
+    selected.value =
+      models.value.find((m) => modelMatches(m, requested))?.id ?? models.value[0]?.id ?? ''
+  },
+  { immediate: true },
+)
 const resolutions = computed(
   () => model.value?.capability_options?.image_output_resolutions ?? ['1K'],
 )

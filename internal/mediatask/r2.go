@@ -39,7 +39,7 @@ func NewR2(endpoint, bucket, region, key, secret, base string) (*R2, error) {
 }
 func (r *R2) URL(key string) string { return r.base + "/" + key }
 func (r *R2) Put(ctx context.Context, key, mime string, data []byte) error {
-	_, err := r.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentType: aws.String(mime), CacheControl: aws.String("public, max-age=300, must-revalidate")})
+	_, err := r.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentType: aws.String(mime), CacheControl: aws.String("no-store")})
 	return err
 }
 func (r *R2) Verify(ctx context.Context, key, mime string, size int64) error {
