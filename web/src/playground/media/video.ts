@@ -76,7 +76,7 @@ interface VideoOption<T> {
 export const maxReferences = 3
 
 // resolutionOrder 按清晰度排列分辨率
-const resolutionOrder = ['720p', '1080p', '4k']
+const resolutionOrder = ['360p', '720p', '1080p', '4k']
 
 // models 返回实时目录中的视频模型
 function models(): Model[] {
@@ -88,15 +88,39 @@ function optionList(model: Model | undefined, key: string): string[] {
   return model?.capability_options?.[key] ?? []
 }
 
+function durationRange(model: Model | undefined): Record<string, number> {
+  return Object.fromEntries(
+    optionList(model, 'video_duration_range').map((entry) => {
+      const [key, value] = entry.split('=')
+      return [key, Number(value)]
+    }),
+  )
+}
+
+function durationValues(model: Model | undefined): number[] {
+  const range = durationRange(model)
+  if (range.min && range.max && range.max >= range.min && range.max <= 3600) {
+    const step = range.step && range.step > 0 ? range.step : 1
+    return Array.from(
+      { length: Math.floor((range.max - range.min) / step) + 1 },
+      (_, index) => range.min! + index * step,
+    )
+  }
+  return optionList(model, 'video_durations_seconds')
+    .map(Number)
+    .sort((a, b) => a - b)
+}
+
 // defaultSettings 返回官网默认设置：16:9、8 秒、模型的第一档分辨率
 export function defaultSettings(model: Model | undefined): VideoSettings {
   const aspects = optionList(model, 'video_aspect_ratios')
   const resolutions = sortedResolutions(model)
+  const values = durationValues(model)
   return {
     model: model?.id ?? '',
     protocol: 'gemini',
     aspectRatio: aspects.includes('16:9') ? '16:9' : (aspects[0] ?? '16:9'),
-    durationSeconds: 8,
+    durationSeconds: durationRange(model).default ?? (values.includes(8) ? 8 : (values[0] ?? 8)),
     resolution: resolutions[0] ?? '720p',
   }
 }
@@ -133,13 +157,13 @@ const aspectRatios = computed(() => optionList(currentModel.value, 'video_aspect
 
 // durations 按官网规则禁用：有尾帧或分辨率高于 720p 时只能选 8 秒
 const durations = computed<VideoOption<number>[]>(() =>
-  optionList(currentModel.value, 'video_durations_seconds')
-    .map(Number)
-    .sort((a, b) => a - b)
-    .map((value) => ({
-      value,
-      disabled: value !== 8 && (state.last !== undefined || state.settings.resolution !== '720p'),
-    })),
+  durationValues(currentModel.value).map((value) => ({
+    value,
+    disabled:
+      !durationRange(currentModel.value).min &&
+      value !== 8 &&
+      (state.last !== undefined || state.settings.resolution !== '720p'),
+  })),
 )
 
 // imageInputs 按实时目录返回模型接受的图片输入：video_inputs 的 frames 为首尾帧、reference_images 为参考图，video_tasks 的 image_to_video 为起始图、reference_to_video 为参考图；两项都未列出时只接受起始图
@@ -167,7 +191,10 @@ const videoInputs = computed(() => imageInputs(currentModel.value))
 const resolutions = computed<VideoOption<string>[]>(() =>
   sortedResolutions(currentModel.value).map((value) => ({
     value,
-    disabled: value !== '720p' && state.settings.durationSeconds !== 8,
+    disabled:
+      !durationRange(currentModel.value).min &&
+      value !== '720p' &&
+      state.settings.durationSeconds !== 8,
   })),
 )
 
@@ -198,9 +225,7 @@ function setModel(id: string): void {
     aspectRatio: optionList(model, 'video_aspect_ratios').includes(settings.aspectRatio)
       ? settings.aspectRatio
       : defaults.aspectRatio,
-    durationSeconds: optionList(model, 'video_durations_seconds').includes(
-      String(settings.durationSeconds),
-    )
+    durationSeconds: durationValues(model).includes(settings.durationSeconds)
       ? settings.durationSeconds
       : defaults.durationSeconds,
     resolution: sortedResolutions(model).includes(settings.resolution)
