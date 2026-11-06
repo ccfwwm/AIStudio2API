@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/mediatask"
 )
 
 type geminiVideoRequest struct {
@@ -65,14 +66,25 @@ type geminiVideoFileData struct {
 }
 
 type openAIVideoRequest struct {
-	Model          string `json:"model"`
-	Prompt         string `json:"prompt"`
-	Seconds        string `json:"seconds"`
-	Size           string `json:"size"`
-	InputReference string `json:"input_reference"`
+	Duration       json.RawMessage   `json:"duration"`
+	Resolution     string            `json:"resolution"`
+	AspectRatio    string            `json:"aspect_ratio"`
+	Images         []json.RawMessage `json:"images"`
+	Audios         []json.RawMessage `json:"audios"`
+	Videos         []json.RawMessage `json:"videos"`
+	Task           string            `json:"task"`
+	Model          string            `json:"model"`
+	Prompt         string            `json:"prompt"`
+	Seconds        string            `json:"seconds"`
+	Size           string            `json:"size"`
+	InputReference string            `json:"input_reference"`
 }
 
 func (s *server) handleGeminiVideoCreate(w http.ResponseWriter, r *http.Request, model string) {
+	if s.config.MediaTasks != nil {
+		s.handleDurableGeminiVideo(w, r, model)
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "video generation is unavailable")
@@ -237,6 +249,10 @@ func videoDuration(raw json.RawMessage) (int, error) {
 }
 
 func (s *server) handleGeminiVideoOperation(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(cleanOperationID(r.PathValue("operation")), "vid_") {
+		s.handleDurableVideoOperation(w, r)
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "video generation is unavailable")
@@ -284,6 +300,10 @@ func (s *server) handleGeminiVideoOperation(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *server) handleOpenAIVideoCreate(w http.ResponseWriter, r *http.Request) {
+	if s.config.MediaTasks != nil {
+		s.handleDurableVideoCreate(w, r)
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "video generation is unavailable")
@@ -348,6 +368,19 @@ func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.Vid
 		request.Prompt = r.FormValue("prompt")
 		request.Seconds = r.FormValue("seconds")
 		request.Size = r.FormValue("size")
+		request.Resolution = r.FormValue("resolution")
+		request.AspectRatio = r.FormValue("aspect_ratio")
+		request.Task = r.FormValue("task")
+		if value := r.FormValue("duration"); value != "" {
+			request.Duration = json.RawMessage(value)
+		}
+		for key, target := range map[string]*[]json.RawMessage{"images": &request.Images, "audios": &request.Audios, "videos": &request.Videos} {
+			if value := r.FormValue(key); value != "" {
+				if err := json.Unmarshal([]byte(value), target); err != nil {
+					return request, nil, fmt.Errorf("%s must be a JSON array", key)
+				}
+			}
+		}
 		file, header, err := r.FormFile("input_reference")
 		if err == nil {
 			defer file.Close()
@@ -415,6 +448,10 @@ func openAIVideoSize(size string) (string, string, error) {
 }
 
 func (s *server) handleOpenAIVideoGet(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.PathValue("video"), "vid_") {
+		s.handleMediaTaskGet(w, r)
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "video generation is unavailable")
@@ -431,6 +468,24 @@ func (s *server) handleOpenAIVideoGet(w http.ResponseWriter, r *http.Request) {
 
 // handleOpenAIVideoList 按 after、limit 与 order 分页列出视频，页内各对象经上游轮询返回当前状态
 func (s *server) handleOpenAIVideoList(w http.ResponseWriter, r *http.Request) {
+	if s.config.MediaTasks != nil {
+		tasks, err := s.config.MediaTasks.List(r.Context(), s.mediaOwner(r), "video")
+		if err != nil {
+			s.mediaTaskError(w, err)
+			return
+		}
+		page, more, err := openAIListPage(r.URL.Query(), tasks, func(t mediatask.Task) string { return t.ID }, listLimits{fallback: 20, min: 0, max: 100})
+		if err != nil {
+			writeOpenAIError(w, 400, "invalid_request", err.Error())
+			return
+		}
+		data := []mediatask.Task{}
+		for _, t := range page {
+			data = append(data, s.config.MediaTasks.Decorate(t))
+		}
+		writeJSON(w, 200, map[string]any{"object": "list", "data": data, "has_more": more})
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "video listing is unavailable")
@@ -464,6 +519,22 @@ func (s *server) handleOpenAIVideoList(w http.ResponseWriter, r *http.Request) {
 
 // handleOpenAIVideoDelete 删除已结束的视频任务及其结果文件
 func (s *server) handleOpenAIVideoDelete(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.PathValue("video"), "vid_") {
+		if !s.mediaReady(w) {
+			return
+		}
+		id := r.PathValue("video")
+		if err := s.config.MediaTasks.Delete(r.Context(), s.mediaOwner(r), id); err != nil {
+			if errors.Is(err, mediatask.ErrNotReady) {
+				writeOpenAIError(w, 409, "video_not_ready", err.Error())
+			} else {
+				s.mediaTaskError(w, err)
+			}
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id, "object": "video.deleted", "deleted": true})
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "video deletion is unavailable")
@@ -525,6 +596,10 @@ func openAIVideoObject(operation aistudio.VideoOperation) map[string]any {
 }
 
 func (s *server) handleOpenAIVideoContent(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.PathValue("video"), "vid_") {
+		s.handleMediaTaskContent(w, r)
+		return
+	}
 	service, ok := s.service.(aistudio.VideoService)
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "video generation is unavailable")

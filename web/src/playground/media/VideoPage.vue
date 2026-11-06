@@ -305,6 +305,7 @@ watch(
                   v-for="(path, videoIndex) in turn.videos ?? ['']"
                   :key="videoIndex"
                   :path="path"
+                  :task-id="turn.task?.id"
                   :aspect-ratio="turn.aspectRatio!"
                 />
               </div>

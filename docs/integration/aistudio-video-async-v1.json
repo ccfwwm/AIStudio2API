@@ -1,0 +1,88 @@
+{
+  "id": "aistudio-video-async-v1",
+  "version": "1",
+  "status": "enabled",
+  "schema_version": 1,
+  "name": "AIStudio R2 video async",
+  "media_types": [
+    "video"
+  ],
+  "operations": [
+    "video"
+  ],
+  "mode": "async",
+  "auth": {
+    "mode": "bearer"
+  },
+  "discovery": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "model_ids": [
+    "data[].id"
+  ],
+  "submit": {
+    "method": "POST",
+    "path": "/v1/videos",
+    "encoding": "json"
+  },
+  "query": {
+    "method": "GET",
+    "path": "/v1/videos/{task_id}"
+  },
+  "recover": {
+    "method": "GET",
+    "path": "/v1/media/tasks/by-idempotency/{idempotency_key}"
+  },
+  "download_auth": {
+    "mode": "none"
+  },
+  "response": {
+    "task_id": [
+      "id"
+    ],
+    "status": [
+      "status"
+    ],
+    "errors": [
+      "error.message",
+      "error.code"
+    ],
+    "states": {
+      "queued": "in_progress",
+      "in_progress": "in_progress",
+      "completed": "completed",
+      "failed": "failed",
+      "expired": "failed",
+      "unknown": "unknown"
+    },
+    "results": [
+      {
+        "path": "output[]",
+        "url": "url",
+        "mime": "mime_type"
+      }
+    ]
+  },
+  "poll_seconds": 5,
+  "materials": [
+    {
+      "kind": "image",
+      "target": "images",
+      "shape": "preserve",
+      "encoding": "preserve"
+    },
+    {
+      "kind": "audio",
+      "target": "audios",
+      "shape": "preserve",
+      "encoding": "preserve"
+    },
+    {
+      "kind": "video",
+      "target": "videos",
+      "shape": "preserve",
+      "encoding": "preserve"
+    }
+  ]
+}

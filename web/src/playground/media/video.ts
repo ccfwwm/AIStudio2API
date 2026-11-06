@@ -373,6 +373,7 @@ const openAIFrames = computed(
 // servicePath 把服务返回的绝对地址换成当前页面同源路径
 function servicePath(uri: string): string {
   const url = new URL(uri, window.location.origin)
+  if (url.origin !== window.location.origin) return url.href
   return `${url.pathname}${url.search}`
 }
 

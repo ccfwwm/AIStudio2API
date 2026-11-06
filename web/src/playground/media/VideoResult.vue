@@ -4,20 +4,28 @@ import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import MediaViewDialog from './MediaViewDialog.vue'
 import { failureText } from '../request'
-import { downloadMedia } from './api'
+import { downloadMedia, getMediaTask } from './api'
+import MediaURL from './MediaURL.vue'
 
 // path 是服务端视频结果的下载路径，src 是已有的视频地址，aspectRatio 是视频加载前占位框的宽高比
-const props = defineProps<{ path?: string; src?: string; aspectRatio?: string }>()
+const props = defineProps<{
+  path?: string
+  src?: string
+  aspectRatio?: string
+  taskId?: string | undefined
+}>()
 const { t, logText } = useI18n()
 const element = ref<HTMLVideoElement>()
 const downloaded = ref('')
 const error = ref('')
 const playing = ref(false)
 const largeView = ref(false)
+const expiresAt = ref<number>()
+const publicURL = computed(() => (props.path?.startsWith('https://') ? props.path : undefined))
 // portrait 为视频是否竖屏，加载后按视频实际宽高确定
 const portrait = ref(props.aspectRatio === '9:16')
 // source 是播放的视频地址
-const source = computed(() => props.src ?? downloaded.value)
+const source = computed(() => props.src ?? publicURL.value ?? downloaded.value)
 
 watch(
   () => props.path,
@@ -27,6 +35,13 @@ watch(
     error.value = ''
     if (!path) return
     try {
+      const id = props.taskId?.replace(/^operations\//, '')
+      if (id?.startsWith('vid_')) {
+        const task = await getMediaTask(id)
+        if (task.status === 'expired') throw new Error('视频结果已过期')
+        expiresAt.value = task.expires_at
+      }
+      if (path.startsWith('https://')) return
       downloaded.value = URL.createObjectURL(await downloadMedia(path))
     } catch (reason) {
       error.value = failureText(reason, t('pg.videoDownloadUnreachable'))
@@ -52,11 +67,16 @@ function openLargeView(): void {
 }
 
 // save 下载视频文件
-function save(): void {
+async function save(): Promise<void> {
   const link = document.createElement('a')
-  link.href = source.value
+  const id = props.taskId?.replace(/^operations\//, '')
+  const local = id?.startsWith('vid_')
+    ? URL.createObjectURL(await downloadMedia(`/v1/videos/${encodeURIComponent(id)}/content`))
+    : undefined
+  link.href = local ?? source.value
   link.download = props.path ? `video-${props.path.split('/').at(-2)}.mp4` : 'video.mp4'
   link.click()
+  if (local) window.setTimeout(() => URL.revokeObjectURL(local), 1000)
 }
 </script>
 
@@ -112,6 +132,7 @@ function save(): void {
         </div>
       </template>
     </div>
+    <MediaURL v-if="publicURL && !error" :url="publicURL" :expires-at="expiresAt" />
     <MediaViewDialog
       v-if="source"
       v-model:open="largeView"

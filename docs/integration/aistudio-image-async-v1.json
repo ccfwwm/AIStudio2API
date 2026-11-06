@@ -1,0 +1,91 @@
+{
+  "id": "aistudio-image-async-v1",
+  "version": "1",
+  "status": "enabled",
+  "schema_version": 1,
+  "name": "AIStudio R2 image async",
+  "media_types": [
+    "image"
+  ],
+  "operations": [
+    "image",
+    "image_edit"
+  ],
+  "mode": "async",
+  "auth": {
+    "mode": "bearer"
+  },
+  "discovery": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "model_ids": [
+    "data[].id"
+  ],
+  "submit": {
+    "method": "POST",
+    "path": "/v1/images/tasks",
+    "encoding": "json"
+  },
+  "query": {
+    "method": "GET",
+    "path": "/v1/images/tasks/{task_id}"
+  },
+  "recover": {
+    "method": "GET",
+    "path": "/v1/media/tasks/by-idempotency/{idempotency_key}"
+  },
+  "download_auth": {
+    "mode": "none"
+  },
+  "response": {
+    "task_id": [
+      "id"
+    ],
+    "status": [
+      "status"
+    ],
+    "errors": [
+      "error.message",
+      "error.code"
+    ],
+    "states": {
+      "queued": "in_progress",
+      "in_progress": "in_progress",
+      "completed": "completed",
+      "failed": "failed",
+      "expired": "failed",
+      "unknown": "unknown"
+    },
+    "results": [
+      {
+        "path": "output[]",
+        "url": "url",
+        "mime": "mime_type"
+      }
+    ]
+  },
+  "poll_seconds": 5,
+  "materials": [
+    {
+      "kind": "image",
+      "target": "images",
+      "shape": "preserve",
+      "encoding": "preserve"
+    }
+  ],
+  "rules": [
+    {
+      "phase": "wire",
+      "op": "fixed",
+      "target": "response_format",
+      "value": "url"
+    },
+    {
+      "phase": "wire",
+      "op": "default",
+      "target": "n",
+      "value": 1
+    }
+  ]
+}

@@ -97,6 +97,8 @@ export async function predictImages(
 interface OpenAIVideo {
   id: string
   status: string
+  url?: string
+  expires_at?: number
   error?: { message?: string } | null
 }
 
@@ -130,7 +132,7 @@ function pollDelay(signal: AbortSignal): Promise<void> {
 // waitOpenAIVideo 每 5 秒轮询 OpenAI 视频对象直到完成，返回结果视频地址
 export async function waitOpenAIVideo(video: OpenAIVideo, signal: AbortSignal): Promise<string> {
   let current = video
-  while (current.status !== 'completed' && current.status !== 'failed') {
+  while (!['completed', 'failed', 'unknown', 'expired'].includes(current.status)) {
     await pollDelay(signal)
     const response = await fetch(`/v1/videos/${encodeURIComponent(video.id)}`, {
       headers: headers(false),
@@ -139,9 +141,9 @@ export async function waitOpenAIVideo(video: OpenAIVideo, signal: AbortSignal): 
     if (!response.ok) throw new Error(await errorMessage(response))
     current = (await response.json()) as OpenAIVideo
   }
-  if (current.status === 'failed')
+  if (current.status !== 'completed')
     throw new Error(current.error?.message ?? t('pg.videoGenerationFailed'))
-  return `/v1/videos/${encodeURIComponent(video.id)}/content`
+  return current.url ?? `/v1/videos/${encodeURIComponent(video.id)}/content`
 }
 
 // createVideo 调用 predictLongRunning 创建视频任务
@@ -169,9 +171,44 @@ export async function waitVideo(operation: VideoOperation, signal: AbortSignal):
 
 // downloadMedia 下载本服务返回的媒体地址
 export async function downloadMedia(url: string): Promise<Blob> {
-  const response = await fetch(url, { headers: headers(false) })
+  const sameOrigin = new URL(url, window.location.origin).origin === window.location.origin
+  const response = await fetch(url, {
+    headers: sameOrigin ? headers(false) : new Headers(),
+    credentials: sameOrigin ? 'same-origin' : 'omit',
+  })
   if (!response.ok) throw new Error(await errorMessage(response))
   return response.blob()
+}
+
+export interface MediaTask {
+  id: string
+  object: string
+  model: string
+  status: string
+  stage: string
+  created_at: number
+  expires_at?: number
+  url?: string
+  error?: { code: string; message: string }
+}
+
+export async function submitImageTask(body: unknown, key: string): Promise<MediaTask> {
+  const h = headers()
+  h.set('Idempotency-Key', key)
+  const response = await fetch('/v1/images/tasks', {
+    method: 'POST',
+    headers: h,
+    body: jsonBody(body),
+  })
+  if (!response.ok) throw new Error(await errorMessage(response))
+  return (await response.json()) as MediaTask
+}
+
+export async function getMediaTask(id: string): Promise<MediaTask> {
+  const path = id.startsWith('vid_') ? '/v1/videos/' : '/v1/images/tasks/'
+  const response = await fetch(path + encodeURIComponent(id), { headers: headers(false) })
+  if (!response.ok) throw new Error(await errorMessage(response))
+  return (await response.json()) as MediaTask
 }
 
 // readImage 把图片文件读为内联图片

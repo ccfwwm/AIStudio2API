@@ -512,6 +512,10 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 		s.handleGeminiCountTokens(w, r, generateRequest, cache)
 		return
 	}
+	if method == "generateContent" && r.URL.Query().Get("async") == "true" {
+		s.handleGeminiImageTask(w, r, generateRequest, request.GenerationConfig)
+		return
+	}
 	audio, err := request.GenerationConfig.audioFormat()
 	if err != nil {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())

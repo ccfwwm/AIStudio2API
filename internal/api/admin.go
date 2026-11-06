@@ -43,14 +43,15 @@ type AdminService interface {
 
 // AdminStatus 表示管理端运行状态
 type AdminStatus struct {
-	State          string             `json:"state"`
-	Running        bool               `json:"running"`
-	Ready          bool               `json:"ready"`
-	Version        string             `json:"version"`
-	ActiveRequests int                `json:"active_requests"`
-	Accounts       AdminAccountCounts `json:"accounts"`
-	Camoufox       AdminCamoufox      `json:"camoufox"`
-	ChromeImport   bool               `json:"chrome_import"`
+	MediaTasksEnabled bool               `json:"media_tasks_enabled"`
+	State             string             `json:"state"`
+	Running           bool               `json:"running"`
+	Ready             bool               `json:"ready"`
+	Version           string             `json:"version"`
+	ActiveRequests    int                `json:"active_requests"`
+	Accounts          AdminAccountCounts `json:"accounts"`
+	Camoufox          AdminCamoufox      `json:"camoufox"`
+	ChromeImport      bool               `json:"chrome_import"`
 }
 
 // InvalidConfigValue 表示加载时取值无效、按默认值生效的一个配置项
