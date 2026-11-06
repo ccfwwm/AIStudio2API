@@ -377,6 +377,8 @@ function openAIForm(modelID: string): FormData {
   form.set('model', modelID)
   form.set('prompt', state.draft)
   form.set('seconds', String(state.settings.durationSeconds))
+  form.set('resolution', state.settings.resolution)
+  form.set('aspect_ratio', state.settings.aspectRatio)
   const size = openAISizes[`${state.settings.aspectRatio} ${state.settings.resolution}`]
   if (size) form.set('size', size)
   if (state.start)
