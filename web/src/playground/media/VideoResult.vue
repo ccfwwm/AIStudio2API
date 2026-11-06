@@ -27,6 +27,11 @@ const portrait = ref(props.aspectRatio === '9:16')
 // source 是播放的视频地址
 const source = computed(() => props.src ?? publicURL.value ?? downloaded.value)
 
+function loadedMetadata(event: Event): void {
+  const video = event.currentTarget as HTMLVideoElement
+  portrait.value = video.videoHeight > video.videoWidth
+}
+
 watch(
   () => props.path,
   async (path) => {
@@ -92,7 +97,7 @@ async function save(): Promise<void> {
           :src="source"
           loop
           playsinline
-          @loadedmetadata="portrait = element!.videoHeight > element!.videoWidth"
+          @loadedmetadata="loadedMetadata"
           @play="playing = true"
           @pause="playing = false"
           @click="toggle"
