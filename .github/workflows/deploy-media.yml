@@ -24,8 +24,10 @@ concurrency:
 
 jobs:
   checks:
+    if: inputs.artifact_revision == ''
     uses: ./.github/workflows/checks.yml
   image:
+    if: always() && (needs.checks.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.artifact_revision != '' && needs.checks.result == 'skipped'))
     needs: checks
     runs-on: ubuntu-24.04
     permissions:
