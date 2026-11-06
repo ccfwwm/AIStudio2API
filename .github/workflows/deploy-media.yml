@@ -1,6 +1,7 @@
 name: Media Build and Deploy
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -46,6 +47,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/ccfwwm/AIStudio2API
       - name: Publish immutable revision
+        if: github.event_name != 'pull_request'
         run: docker push "ghcr.io/ccfwwm/aistudio2api:sha-$GITHUB_SHA"
       - name: Deploy verified image
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy)
