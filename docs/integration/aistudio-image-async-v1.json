@@ -77,12 +77,18 @@
   "rules": [
     {
       "phase": "wire",
+      "op": "rename",
+      "source": "ratio",
+      "target": "aspect_ratio"
+    },
+    {
+      "phase": "wire",
       "op": "fixed",
       "target": "response_format",
       "value": "url"
     },
     {
-      "phase": "wire",
+      "phase": "semantic",
       "op": "default",
       "target": "n",
       "value": 1

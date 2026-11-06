@@ -65,6 +65,14 @@
     ]
   },
   "poll_seconds": 5,
+  "rules": [
+    {
+      "phase": "wire",
+      "op": "rename",
+      "source": "ratio",
+      "target": "aspect_ratio"
+    }
+  ],
   "materials": [
     {
       "kind": "image",
