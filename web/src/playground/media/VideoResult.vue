@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
+import { useConsole } from '@/console'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import MediaViewDialog from './MediaViewDialog.vue'
 import { failureText } from '../request'
@@ -15,6 +16,7 @@ const props = defineProps<{
   taskId?: string | undefined
 }>()
 const { t, logText } = useI18n()
+const catalog = useConsole()
 const element = ref<HTMLVideoElement>()
 const downloaded = ref('')
 const error = ref('')
@@ -33,23 +35,28 @@ function loadedMetadata(event: Event): void {
 }
 
 watch(
-  () => props.path,
-  async (path) => {
+  [() => props.path, () => catalog.config.value?.proxy_api_key, () => props.taskId],
+  async ([path, configuredKey, taskID], _previous, onCleanup) => {
+    let active = true
+    onCleanup(() => (active = false))
     if (downloaded.value) URL.revokeObjectURL(downloaded.value)
     downloaded.value = ''
     error.value = ''
-    if (!path) return
+    expiresAt.value = undefined
+    if (!path || configuredKey === undefined) return
     try {
-      const id = props.taskId?.replace(/^operations\//, '')
+      const id = taskID?.replace(/^operations\//, '')
       if (id?.startsWith('vid_')) {
         const task = await getMediaTask(id)
+        if (!active) return
         if (task.status === 'expired') throw new Error('视频结果已过期')
         expiresAt.value = task.expires_at
       }
       if (path.startsWith('https://')) return
-      downloaded.value = URL.createObjectURL(await downloadMedia(path))
+      const blob = await downloadMedia(path)
+      if (active) downloaded.value = URL.createObjectURL(blob)
     } catch (reason) {
-      error.value = failureText(reason, t('pg.videoDownloadUnreachable'))
+      if (active) error.value = failureText(reason, t('pg.videoDownloadUnreachable'))
     }
   },
   { immediate: true },
@@ -130,6 +137,7 @@ async function save(): Promise<void> {
             ms-button
             class="ms-button-borderless ms-button-icon ms-button-small"
             :aria-label="t('pg.downloadVideo')"
+            :disabled="catalog.config.value === null"
             @click="save"
           >
             <UiIcon name="download" :size="20" />
