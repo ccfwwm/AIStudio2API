@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 type musicTaskRequest struct {
 	Model          string            `json:"model"`
 	Prompt         string            `json:"prompt"`
+	Messages       []musicMessage    `json:"messages"`
 	Title          string            `json:"title"`
 	Lyrics         string            `json:"lyrics"`
 	Style          string            `json:"style"`
@@ -35,6 +37,68 @@ type musicTaskRequest struct {
 	N              int               `json:"n"`
 	Async          *bool             `json:"async"`
 	Stream         bool              `json:"stream"`
+}
+
+type musicMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+// sub2api's chat_music template preserves ordered messages on the wire.
+// Flatten their text into music instructions and retain every image input.
+func (p *musicTaskRequest) normalizeMessages() error {
+	if len(p.Messages) == 0 {
+		return nil
+	}
+	if len(p.Messages) > 64 || strings.TrimSpace(p.Prompt) != "" {
+		return errors.New("use prompt or up to 64 music messages, not both")
+	}
+	var text []string
+	for _, message := range p.Messages {
+		if message.Role != "user" && message.Role != "system" {
+			return errors.New("music messages support user and system roles only")
+		}
+		var value string
+		if json.Unmarshal(message.Content, &value) == nil && !bytes.Equal(bytes.TrimSpace(message.Content), []byte("null")) {
+			if strings.TrimSpace(value) != "" {
+				text = append(text, message.Role+":\n"+value)
+			}
+			continue
+		}
+		var parts []struct {
+			Type  string          `json:"type"`
+			Text  *string         `json:"text"`
+			Image json.RawMessage `json:"image_url"`
+		}
+		d := json.NewDecoder(bytes.NewReader(message.Content))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&parts); err != nil || len(parts) == 0 {
+			return errors.New("music message content must be text or ordered text/image_url blocks")
+		}
+		for _, part := range parts {
+			switch part.Type {
+			case "text":
+				if part.Text == nil || len(part.Image) != 0 {
+					return errors.New("music text blocks require text only")
+				}
+				if strings.TrimSpace(*part.Text) != "" {
+					text = append(text, message.Role+":\n"+*part.Text)
+				}
+			case "image_url":
+				if part.Text != nil || len(part.Image) == 0 || bytes.Equal(bytes.TrimSpace(part.Image), []byte("null")) {
+					return errors.New("music image blocks require image_url only")
+				}
+				p.Images = append(p.Images, part.Image)
+			default:
+				return errors.New("music messages accept text and image_url blocks only")
+			}
+		}
+	}
+	if len(text) == 0 {
+		return errors.New("music messages require non-empty text instructions")
+	}
+	p.Prompt = strings.Join(text, "\n\n")
+	return nil
 }
 
 func musicDuration(raw json.RawMessage) (int, error) {
@@ -116,6 +180,10 @@ func (s *server) handleMusicTaskCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
 		writeOpenAIError(w, 400, "invalid_request", "request body must contain one JSON value")
+		return
+	}
+	if err := input.normalizeMessages(); err != nil {
+		writeOpenAIError(w, 400, "invalid_messages", err.Error())
 		return
 	}
 	g, err := input.generation()

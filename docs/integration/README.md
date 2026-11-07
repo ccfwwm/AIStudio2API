@@ -67,6 +67,10 @@ Gemini `predictLongRunning` 同样接入此队列，操作名称、查询格式�
 包括 `lyria-3.5`、`lyria-3-pro-preview`、`lyria-3-clip-preview`。
 Gemma 是文本模型，不接受为音乐任务。
 
+也可用 `messages` 替代 `prompt`，接收有序的 `system`／`user` 文本及
+`text`／`image_url` 内容块，兼容 sub2api 的 `chat_music` 模板。
+文字按顺序转为音乐指令，图片进入同一套素材验证；不能同时提供 `prompt` 和 `messages`。
+
 ```json
 {
   "model": "lyria-3-clip-preview",
