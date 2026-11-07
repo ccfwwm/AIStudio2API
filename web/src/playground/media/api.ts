@@ -205,10 +205,37 @@ export async function submitImageTask(body: unknown, key: string): Promise<Media
 }
 
 export async function getMediaTask(id: string): Promise<MediaTask> {
-  const path = id.startsWith('vid_') ? '/v1/videos/' : '/v1/images/tasks/'
+  const path = id.startsWith('aud_')
+    ? '/v1/audio/generations/'
+    : id.startsWith('vid_')
+      ? '/v1/videos/'
+      : '/v1/images/tasks/'
   const response = await fetch(path + encodeURIComponent(id), { headers: headers(false) })
   if (!response.ok) throw new Error(await errorMessage(response))
   return (await response.json()) as MediaTask
+}
+
+export async function submitMusicTask(
+  body: unknown,
+  key: string,
+  signal?: AbortSignal,
+): Promise<MediaTask> {
+  const h = headers()
+  h.set('Idempotency-Key', key)
+  const response = await fetch('/v1/audio/generations', {
+    method: 'POST',
+    headers: h,
+    body: jsonBody(body),
+    ...(signal ? { signal } : {}),
+  })
+  if (!response.ok) throw new Error(await errorMessage(response))
+  return (await response.json()) as MediaTask
+}
+
+export async function listMusicTasks(): Promise<MediaTask[]> {
+  const response = await fetch('/v1/audio/generations', { headers: headers(false) })
+  if (!response.ok) throw new Error(await errorMessage(response))
+  return ((await response.json()) as { data: MediaTask[] }).data
 }
 
 // readImage 把图片文件读为内联图片

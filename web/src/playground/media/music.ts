@@ -5,10 +5,15 @@ import { useI18n, type TranslationKey } from '@/i18n'
 import type { Model } from '@/types'
 import { failureText } from '../request'
 import { newTurnID } from '../session'
-import { audioBlob, generateContent, responseText, type InlineImage } from './api'
+import {
+  downloadMedia,
+  listMusicTasks,
+  submitMusicTask,
+  type MediaTask,
+  type InlineImage,
+} from './api'
 import { modelMatches } from '../catalog'
 import { pageKindOf } from './kinds'
-import { requestTitle } from '../title'
 
 // MusicImage 是音乐提示中的参考图片
 interface MusicImage extends InlineImage {
@@ -130,13 +135,17 @@ const state = reactive({
   lyrics: '',
   running: false,
   error: '',
+  task: undefined as MediaTask | undefined,
+  tasks: [] as MediaTask[],
 })
 let controller: AbortController | undefined
 
 // 关闭桌面窗口时，生成中与只存在于页面的音乐保留页面
 keepPage(() => state.running || state.audio?.url.startsWith('blob:') === true)
-// sessionEpoch 在每次回到空态时递增，标识标题请求所属的会话
+// Ignore responses from a previous editor session or API key.
 let sessionEpoch = 0
+let refreshing = false
+let ownerKey: string | undefined
 
 const currentModel = computed(() => models().find((model) => model.id === state.model))
 
@@ -178,6 +187,7 @@ function newSession(): void {
     lyrics: '',
     running: false,
     error: '',
+    task: undefined,
   })
   setAudio(undefined)
 }
@@ -233,64 +243,110 @@ function removeSection(index: number): void {
   syncSections()
 }
 
-// requestBody 按官网运行请求组合 generateContent：图片在前，提示词在后，输出音频
-function requestBody(model: Model): Record<string, unknown> {
-  return {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          ...state.images.map((image) => ({
-            inlineData: { mimeType: image.mimeType, data: image.data },
-          })),
-          { text: state.prompt },
-        ],
-      },
-    ],
-    generationConfig: {
-      ...(model.top_p === undefined ? {} : { topP: model.top_p }),
-      ...(model.top_k === undefined ? {} : { topK: model.top_k }),
-      responseModalities: ['AUDIO'],
-    },
+function selectTask(task: MediaTask): void {
+  const sameAudio = state.task?.id === task.id && state.audio?.url === task.url
+  state.task = task
+  state.model = task.model
+  state.editing = true
+  if (!sameAudio)
+    setAudio(
+      task.status === 'completed' && task.url
+        ? {
+            url: task.url,
+            name: task.id + (task.url.endsWith('.mp3') ? '.mp3' : '.wav'),
+          }
+        : undefined,
+    )
+}
+
+// Recover owner-scoped jobs even when a submission response was lost.
+async function restore(): Promise<void> {
+  if (refreshing || useConsole().config.value === null) return
+  const currentKey = useConsole().config.value?.proxy_api_key
+  if (ownerKey !== undefined && ownerKey !== currentKey) resetOwner()
+  ownerKey = currentKey
+  refreshing = true
+  const epoch = sessionEpoch
+  const key = useConsole().config.value?.proxy_api_key
+  try {
+    const tasks = await listMusicTasks()
+    if (epoch !== sessionEpoch || key !== useConsole().config.value?.proxy_api_key) return
+    state.tasks = tasks
+    const selected = state.task
+      ? tasks.find((t) => t.id === state.task?.id)
+      : tasks.find((t) => t.model === state.model)
+    if (selected) selectTask(selected)
+  } catch (error) {
+    if (epoch === sessionEpoch) state.error = failureText(error, '读取音乐任务失败')
+  } finally {
+    refreshing = false
+    if (key !== useConsole().config.value?.proxy_api_key) void restore()
   }
 }
 
-// generateTitle 与官网一样在歌曲未命名时于提交时以提示词生成歌名，失败时保持未命名
-async function generateTitle(model: string, prompt: string): Promise<void> {
-  const title = await requestTitle(model, prompt, prompt, () => ({
-    owner: sessionEpoch,
-    title: state.title,
-  }))
-  if (title !== '') state.title = title
+function resetOwner(): void {
+  newSession()
+  state.tasks = []
+}
+
+async function downloadTask(task: MediaTask): Promise<void> {
+  try {
+    const blob = await downloadMedia(
+      '/v1/audio/generations/' + encodeURIComponent(task.id) + '/content',
+    )
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = task.id + (blob.type.includes('mpeg') ? '.mp3' : '.wav')
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (error) {
+    state.error = failureText(error, '下载音乐失败')
+  }
 }
 
 // run 生成音乐，结果放入播放栏，文字部分作为歌词与段落说明
 async function run(): Promise<void> {
   const model = currentModel.value
-  if (state.running || model === undefined || state.prompt.trim() === '') return
-  if (state.title === '') void generateTitle(model.id, state.prompt)
+  if (
+    state.running ||
+    model === undefined ||
+    state.prompt.trim() === '' ||
+    useConsole().config.value === null
+  )
+    return
+  if (state.task && ['queued', 'in_progress', 'unknown'].includes(state.task.status)) return
   state.running = true
   state.error = ''
   controller = new AbortController()
   const signal = controller.signal
+  const epoch = sessionEpoch
   try {
-    const response = await generateContent(model.id, requestBody(model), signal)
-    const candidate = response.candidates?.[0]
-    const parts = candidate?.content?.parts ?? []
-    const blob = audioBlob(parts)
-    state.lyrics = responseText(parts)
-    if (blob === undefined) {
-      const reason = candidate?.finishReason ?? response.promptFeedback?.blockReason
-      state.error = reason ? t('pg.noAudioReason').replace('{reason}', reason) : t('pg.noAudio')
-    } else {
-      const extension = blob.type.includes('wav') ? 'wav' : 'mp3'
-      setAudio({ url: URL.createObjectURL(blob), name: `${model.id}.${extension}` })
+    const task = await submitMusicTask(
+      {
+        model: model.id,
+        prompt: state.prompt,
+        images: state.images.map(({ mimeType, data }) => ({ mime_type: mimeType, b64_json: data })),
+        audio_format: 'wav',
+        response_format: 'url',
+        n: 1,
+      },
+      crypto.randomUUID(),
+      signal,
+    )
+    if (epoch === sessionEpoch) {
+      state.tasks.unshift(task)
+      selectTask(task)
     }
   } catch (error) {
-    if (!signal.aborted) state.error = failureText(error, t('pg.musicUnreachable'))
+    if (!signal.aborted && epoch === sessionEpoch)
+      state.error = failureText(error, t('pg.musicUnreachable'))
+    if (epoch === sessionEpoch) void restore()
   } finally {
-    state.running = false
-    controller = undefined
+    if (epoch === sessionEpoch) {
+      state.running = false
+      controller = undefined
+    }
   }
 }
 
@@ -315,5 +371,9 @@ export function useMusic() {
     removeSection,
     run,
     stop,
+    restore,
+    resetOwner,
+    selectTask,
+    downloadTask,
   }
 }

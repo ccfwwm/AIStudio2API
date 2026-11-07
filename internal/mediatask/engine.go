@@ -217,6 +217,10 @@ func (e *Engine) process(parent context.Context, t Task) {
 		ext = ".mp4"
 	case "video/webm":
 		ext = ".webm"
+	case "audio/wav":
+		ext = ".wav"
+	case "audio/mpeg":
+		ext = ".mp3"
 	}
 	key := path.Join("aistudio2api", t.Kind+"s", time.Unix(t.CreatedAt, 0).UTC().Format("2006/01/02"), t.ID+ext)
 	err = e.objects.Put(ctx, key, m.MIME, data)

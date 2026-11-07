@@ -182,6 +182,66 @@ export function musicCode(language: MusicCodeLanguage, input: MusicCodeInput): s
   return language === 'python' ? musicPython(input) : musicTypescript(input)
 }
 
+// The music page uses durable jobs; synchronous Gemini examples remain available in Access.
+export function asyncMusicCode(language: MusicCodeLanguage, input: MusicCodeInput): string {
+  const body = {
+    model: input.model,
+    prompt: musicPrompt(input),
+    images: input.images.map((image) => ({ mime_type: image.mimeType, b64_json: image.data })),
+    audio_format: 'wav',
+    response_format: 'url',
+    n: 1,
+  }
+  if (language === 'python')
+    return `# pip install requests
+import json, os, time, uuid
+import requests
+
+base = ${JSON.stringify(input.baseURL)}
+headers = {"Authorization": "Bearer " + os.environ["GEMINI_API_KEY"]}
+body = json.loads(${JSON.stringify(JSON.stringify(body))})
+response = requests.post(base + "/v1/audio/generations", json=body,
+    headers={**headers, "Idempotency-Key": str(uuid.uuid4())}, timeout=60)
+response.raise_for_status()
+task = response.json()
+while task["status"] in ("queued", "in_progress"):
+    time.sleep(5)
+    response = requests.get(base + "/v1/audio/generations/" + task["id"], headers=headers, timeout=60)
+    response.raise_for_status()
+    task = response.json()
+if task["status"] != "completed":
+    raise RuntimeError(task)  # Never automatically resubmit unknown tasks.
+print(task["url"], task["expires_at"])
+# The CDN is public: do not send the service API key to it.
+response = requests.get(task["url"], timeout=120)
+response.raise_for_status()
+open("music.wav", "wb").write(response.content)
+`
+  return `import { writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+const base = ${JSON.stringify(input.baseURL)};
+const headers = { Authorization: 'Bearer ' + process.env.GEMINI_API_KEY };
+async function read(response: Response) {
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return response.json();
+}
+let task = await read(await fetch(base + '/v1/audio/generations', {
+  method: 'POST', headers: {...headers, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID()},
+  body: JSON.stringify(${JSON.stringify(body, null, 2)}),
+}));
+while (['queued', 'in_progress'].includes(task.status)) {
+  await new Promise(resolve => setTimeout(resolve, 5000));
+  task = await read(await fetch(base + '/v1/audio/generations/' + task.id, {headers}));
+}
+if (task.status !== 'completed') throw new Error(JSON.stringify(task));
+console.log(task.url, task.expires_at);
+// Never send the service API key to the public CDN.
+const response = await fetch(task.url);
+if (!response.ok) throw new Error('Download HTTP ' + response.status);
+await writeFile('music.wav', new Uint8Array(await response.arrayBuffer()));
+`
+}
+
 // RealtimeMusicCodeInput 是实时音乐示例代码所需的非空提示词、已设置的生成参数与服务地址
 interface RealtimeMusicCodeInput {
   baseURL: string

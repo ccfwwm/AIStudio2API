@@ -33,9 +33,10 @@ type imageTaskRequest struct {
 	N              int               `json:"n"`
 }
 type mediaTaskPayload struct {
-	Generate aistudio.GenerateRequest `json:"generate"`
-	Format   string                   `json:"format"`
-	Native   bool                     `json:"native"`
+	Generate    aistudio.GenerateRequest `json:"generate"`
+	Format      string                   `json:"format"`
+	Native      bool                     `json:"native"`
+	AudioFormat string                   `json:"audio_format,omitempty"`
 }
 type mediaTaskResult struct {
 	Format      string `json:"format"`
@@ -126,7 +127,26 @@ func (s *server) executeMediaTask(ctx context.Context, t mediatask.Task, payload
 		}
 	}
 	if len(media) != 1 {
-		return mediatask.Generated{}, fmt.Errorf("expected one %s output, received %d (finish=%s)", t.Kind, len(media), result.finishReason)
+		if t.Kind == "audio" && len(media) > 0 {
+			joined, joinErr := joinedAudio(media)
+			if joinErr != nil {
+				return mediatask.Generated{}, joinErr
+			}
+			media = []aistudio.Blob{joined}
+		} else {
+			return mediatask.Generated{}, fmt.Errorf("expected one %s output, received %d (finish=%s)", t.Kind, len(media), result.finishReason)
+		}
+	}
+	if t.Kind == "audio" {
+		format := p.AudioFormat
+		if format == "" {
+			format = "wav"
+		}
+		data, mime, err := encodeSpeechResponse(media[0], format)
+		if err != nil {
+			return mediatask.Generated{}, err
+		}
+		media[0] = aistudio.Blob{Data: data, MIME: mime}
 	}
 	meta := mediaTaskResult{Format: p.Format, Native: p.Native, Text: result.text.String(), Usage: openAIImageUsage(result.usage)}
 	if result.usage != nil {
@@ -161,6 +181,8 @@ func (s *server) submitMedia(w http.ResponseWriter, r *http.Request, kind string
 	base := "/v1/images/tasks/"
 	if kind == "video" {
 		base = "/v1/videos/"
+	} else if kind == "audio" {
+		base = "/v1/audio/generations/"
 	}
 	w.Header().Set("Location", base+t.ID)
 	w.Header().Set("Retry-After", "5")
@@ -184,12 +206,15 @@ func (s *server) lookupMedia(w http.ResponseWriter, r *http.Request) (mediatask.
 	if id == "" {
 		id = r.PathValue("video")
 	}
+	if id == "" {
+		id = r.PathValue("audio")
+	}
 	t, err := s.config.MediaTasks.Get(r.Context(), s.mediaOwner(r), id)
 	if err != nil {
 		s.mediaTaskError(w, err)
 		return t, false
 	}
-	if r.PathValue("video") != "" && t.Kind != "video" || r.PathValue("task") != "" && t.Kind != "image" {
+	if r.PathValue("video") != "" && t.Kind != "video" || r.PathValue("task") != "" && t.Kind != "image" || r.PathValue("audio") != "" && t.Kind != "audio" {
 		s.mediaTaskError(w, mediatask.ErrNotFound)
 		return t, false
 	}
@@ -263,7 +288,7 @@ func (s *server) handleMediaTaskResult(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, body)
 		return
 	}
-	item := map[string]any{}
+	item := map[string]any{"mime_type": t.MIME}
 	if meta.Format != "b64_json" {
 		item["url"] = t.URL
 	}
@@ -271,7 +296,11 @@ func (s *server) handleMediaTaskResult(w http.ResponseWriter, r *http.Request) {
 		item["b64_json"] = data
 	}
 	if meta.Text != "" {
-		item["revised_prompt"] = meta.Text
+		if t.Kind == "audio" {
+			item["text"] = meta.Text
+		} else {
+			item["revised_prompt"] = meta.Text
+		}
 	}
 	writeJSON(w, 200, map[string]any{"id": t.ID, "created": t.CompletedAt, "data": []any{item}, "usage": meta.Usage, "expires_at": t.ExpiresAt})
 }
@@ -447,6 +476,13 @@ func (s *server) validateMediaModel(ctx context.Context, g *aistudio.GenerateReq
 	}
 	if kind == "video" && !aistudio.IsVideoModel(model) {
 		return errors.New("model is not a video generator")
+	}
+	if kind == "audio" {
+		if !model.Capabilities["music_route"] || !slices.Contains(model.Methods, "generateContent") {
+			return errors.New("model is not a non-realtime music generator")
+		}
+		g.Model = model.ID
+		return nil
 	}
 	g.Model = model.ID
 	check := func(value, key string) error {
