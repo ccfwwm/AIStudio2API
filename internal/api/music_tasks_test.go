@@ -92,6 +92,9 @@ func TestMusicTaskDurableHTTPAndNativeDelivery(t *testing.T) {
 	for i, model := range []string{"lyria-3.5", "lyria-3-pro-preview", "lyria-3-clip-preview"} {
 		path := "/v1/audio/generations"
 		body := `{"model":"` + model + `","prompt":"piano","response_format":"both"}`
+		if i == 1 {
+			body = `{"model":"` + model + `","messages":[{"role":"system","content":"instrumental"},{"role":"user","content":[{"type":"text","text":"piano"}]}],"response_format":"both"}`
+		}
 		if i == 2 {
 			path = "/v1beta/models/" + model + ":generateContent?async=true&delivery_compat=true"
 			body = `{"contents":[{"role":"user","parts":[{"text":"piano"}]}],"generationConfig":{"responseModalities":["TEXT","AUDIO"]}}`
@@ -178,6 +181,37 @@ func TestMusicTaskDurableHTTPAndNativeDelivery(t *testing.T) {
 	list := call("GET", "/v1/audio/generations", "", "", "test-key")
 	if list.Code != 200 || strings.Count(list.Body.String(), `"object":"audio"`) != 3 {
 		t.Fatalf("history: %s", list.Body)
+	}
+}
+
+func TestMusicMessagesPreserveOrderedInstructionsAndImages(t *testing.T) {
+	var p musicTaskRequest
+	err := json.Unmarshal([]byte(`{"messages":[{"role":"system","content":"No vocals"},{"role":"user","content":[{"type":"text","text":"Gentle piano"},{"type":"image_url","image_url":{"url":"https://example.com/cover.png","role":"reference"}},{"type":"text","text":"Warm ending"}]}]}`), &p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.normalizeMessages(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Prompt != "system:\nNo vocals\n\nuser:\nGentle piano\n\nuser:\nWarm ending" || len(p.Images) != 1 || !bytes.Contains(p.Images[0], []byte(`"role":"reference"`)) {
+		t.Fatalf("dropped or reordered music input: %+v", p)
+	}
+	if _, err = p.generation(); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"prompt":"x","messages":[{"role":"user","content":"y"}]}`,
+		`{"messages":[{"role":"assistant","content":"x"}]}`,
+		`{"messages":[{"role":"user","content":null}]}`,
+		`{"messages":[{"role":"user","content":" "}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{}}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":null}]}]}`,
+	} {
+		var bad musicTaskRequest
+		json.Unmarshal([]byte(raw), &bad)
+		if bad.normalizeMessages() == nil {
+			t.Fatalf("accepted invalid music messages: %s", raw)
+		}
 	}
 }
 
