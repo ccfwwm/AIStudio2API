@@ -1,0 +1,462 @@
+{
+  "date": "2026-11-07",
+  "url": "https://aistudio.aicodeme.xyz",
+  "music_page": "https://aistudio.aicodeme.xyz/new_music",
+  "pull_requests": [
+    "https://github.com/ccfwwm/AIStudio2API/pull/5",
+    "https://github.com/ccfwwm/AIStudio2API/pull/6"
+  ],
+  "workflow": "https://github.com/ccfwwm/AIStudio2API/actions/runs/42330539704",
+  "release": {
+    "deployment": {
+      "revision": "047b3548bffa69e2373ea1bd58ea4dcbbeb1a4c0",
+      "image": "ghcr.io/ccfwwm/aistudio2api:sha-047b3548bffa69e2373ea1bd58ea4dcbbeb1a4c0",
+      "image_id": "sha256:ba3bced6ce4ec2ea3d7909e3c90a8d9c2ce42a1df448708843551f74d7c9e1ab",
+      "archive_sha256": "sha256:2c6e00348eb3c4fc61c189179115106241ccd16921147fc04e326cea441704a2",
+      "domain": "aistudio.aicodeme.xyz",
+      "backup": "/opt/aistudio2api/backups/20261107T025242Z",
+      "deployed_at": "20261107T025242Z"
+    },
+    "containers_checked": 40,
+    "changed_containers": [
+      "aistudio2api"
+    ],
+    "other_containers_preserved": 39,
+    "shared_network": true,
+    "health": 200,
+    "tasks_by_kind_status": [
+      [
+        "audio",
+        "completed",
+        7
+      ],
+      [
+        "image",
+        "completed",
+        5
+      ],
+      [
+        "video",
+        "completed",
+        3
+      ]
+    ],
+    "env_permissions": {
+      "data/.env": "0o600",
+      "r2.env": "0o600"
+    }
+  },
+  "direct": [
+    {
+      "model": "lyria-3.5",
+      "id": "aud_O5E3PJYH7VZE3Z24ZOOX5RE3VQ",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_O5E3PJYH7VZE3Z24ZOOX5RE3VQ.wav",
+      "format": "wav",
+      "native": false,
+      "submit_seconds": 0.319,
+      "idempotent": true,
+      "recovery": true,
+      "conflict": 409,
+      "sha256": "3329287e3f1f496bc0490bfe6f4e49b61ef683e675ba2961d3be699cea4ebfed",
+      "bytes": 10921004,
+      "mime": "audio/wav",
+      "cache_control": "no-store",
+      "range": 206,
+      "unauthenticated": 401,
+      "retention_days": 15,
+      "codec_name": "pcm_s16le",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 61.910204
+    },
+    {
+      "model": "lyria-3-pro-preview",
+      "id": "aud_6ROQQVUES37AGZ57D5M7F2HW32",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_6ROQQVUES37AGZ57D5M7F2HW32.mp3",
+      "format": "mp3",
+      "native": false,
+      "submit_seconds": 0.28,
+      "idempotent": true,
+      "recovery": true,
+      "conflict": 409,
+      "sha256": "6459993390c3cad3b1b205a4084b3d556db55b4fe7ee53994a55fccb666a3d60",
+      "bytes": 1440560,
+      "mime": "audio/mpeg",
+      "cache_control": "no-store",
+      "range": 206,
+      "unauthenticated": 401,
+      "retention_days": 15,
+      "codec_name": "mp3",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 59.768125
+    },
+    {
+      "model": "lyria-3-clip-preview",
+      "id": "aud_EDFPSA5OHXME5JUU6YMTSZHGLW",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_EDFPSA5OHXME5JUU6YMTSZHGLW.wav",
+      "format": "wav",
+      "native": true,
+      "submit_seconds": 0.239,
+      "idempotent": true,
+      "recovery": true,
+      "conflict": 409,
+      "sha256": "b766b417dfa65357cfc54cc5950106550e0e84beba25e9430275045dad483e26",
+      "bytes": 5428268,
+      "mime": "audio/wav",
+      "cache_control": "no-store",
+      "range": 206,
+      "unauthenticated": 401,
+      "retention_days": 15,
+      "codec_name": "pcm_s16le",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 30.772245
+    }
+  ],
+  "sub2api": [
+    {
+      "model": "lyria-3.5",
+      "id": "mt_6adad51d-2291-4d94-a957-bb5d911b5107",
+      "upstream_id": "aud_JP5W6H7MDUSMGV5YAJX7WAVDPO",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_JP5W6H7MDUSMGV5YAJX7WAVDPO.wav",
+      "submit_seconds": 0.499,
+      "idempotent": true,
+      "sha256": "621ef4f6b033374518192ec83092f049eb4ab2a3664e714cdc2b620b45e90c5f",
+      "bytes": 9944108,
+      "mime": "audio/wav",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "1.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "1.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "1.20000000"
+        }
+      ],
+      "codec_name": "pcm_s16le",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 56.372245
+    },
+    {
+      "model": "lyria-3-pro-preview",
+      "id": "mt_2ea68068-f61c-4a7c-b3ce-2095d21d6e88",
+      "upstream_id": "aud_AR44AUGOJ5V35Z4IFRKHGDJS5V",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_AR44AUGOJ5V35Z4IFRKHGDJS5V.wav",
+      "submit_seconds": 0.188,
+      "idempotent": true,
+      "sha256": "73dcd34269de97850ecba295f0af3d6a801e5505ccf1fcee6b2eea23b3b75a41",
+      "bytes": 10704428,
+      "mime": "audio/wav",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "1.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "1.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "1.20000000"
+        }
+      ],
+      "codec_name": "pcm_s16le",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 60.682449
+    },
+    {
+      "model": "lyria-3-clip-preview",
+      "id": "mt_688036dd-9ebf-4399-8c53-4a3b5895bd9b",
+      "upstream_id": "aud_IT7Q2LYFRXVTFHJYD6YCW2HCFQ",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_IT7Q2LYFRXVTFHJYD6YCW2HCFQ.wav",
+      "submit_seconds": 0.233,
+      "idempotent": true,
+      "sha256": "bf1b62ddcb17a0fc8724e522f87a47b2c406fd90b90d27f74ea56af8d5e9daf8",
+      "bytes": 5147180,
+      "mime": "audio/wav",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "1.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "1.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "1.20000000"
+        }
+      ],
+      "codec_name": "pcm_s16le",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 29.178776
+    }
+  ],
+  "chat_music": [
+    {
+      "model": "lyria-3-clip-preview",
+      "id": "mt_1f286f14-4c6d-41d9-ba6d-f34e00b16a09",
+      "path": "/v1/chat/completions",
+      "upstream_id": "aud_WV7OLVAFSQV67DJRBDPE2ILEGY",
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_WV7OLVAFSQV67DJRBDPE2ILEGY.wav",
+      "idempotent": true,
+      "sha256": "f8d99d2f1f1453b0cb8c10ba97162ea4a4e6a0df4eaafb2b08a5b4250934bb65",
+      "bytes": 4382252,
+      "mime": "audio/wav",
+      "artifact_count": 1,
+      "account_id": 2205,
+      "range": 206,
+      "unauthenticated": 401,
+      "settled": "1.20000000",
+      "ledger": [
+        {
+          "kind": "all",
+          "count": 1,
+          "amount": "1.20000000"
+        },
+        {
+          "kind": "release",
+          "count": 1,
+          "amount": "0.00000000"
+        },
+        {
+          "kind": "reserve",
+          "count": 1,
+          "amount": "1.20000000"
+        }
+      ],
+      "codec_name": "pcm_s16le",
+      "sample_rate": "44100",
+      "channels": 2,
+      "duration": null,
+      "duration_seconds": 24.842449
+    }
+  ],
+  "browser": {
+    "playback": [
+      {
+        "model": "lyria-3.5",
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_O5E3PJYH7VZE3Z24ZOOX5RE3VQ.wav",
+        "duration": 61.910204,
+        "seekTime": 5,
+        "readyState": 4
+      },
+      {
+        "model": "lyria-3-pro-preview",
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_6ROQQVUES37AGZ57D5M7F2HW32.mp3",
+        "duration": 59.768125,
+        "seekTime": 5,
+        "readyState": 4
+      },
+      {
+        "model": "lyria-3-clip-preview",
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_EDFPSA5OHXME5JUU6YMTSZHGLW.wav",
+        "duration": 30.772245,
+        "seekTime": 5,
+        "readyState": 4
+      }
+    ],
+    "downloads": [
+      {
+        "model": "lyria-3.5",
+        "bytes": 10921004,
+        "filename": "aud_O5E3PJYH7VZE3Z24ZOOX5RE3VQ.wav"
+      },
+      {
+        "model": "lyria-3-pro-preview",
+        "bytes": 1440560,
+        "filename": "aud_6ROQQVUES37AGZ57D5M7F2HW32.mp3"
+      },
+      {
+        "model": "lyria-3-clip-preview",
+        "bytes": 5428268,
+        "filename": "aud_EDFPSA5OHXME5JUU6YMTSZHGLW.wav"
+      }
+    ],
+    "restored": {
+      "tasks": 4,
+      "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_EDFPSA5OHXME5JUU6YMTSZHGLW.wav"
+    },
+    "cdn": [
+      {
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_O5E3PJYH7VZE3Z24ZOOX5RE3VQ.wav",
+        "leakedCredential": false
+      },
+      {
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_6ROQQVUES37AGZ57D5M7F2HW32.mp3",
+        "leakedCredential": false
+      },
+      {
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_EDFPSA5OHXME5JUU6YMTSZHGLW.wav",
+        "leakedCredential": false
+      },
+      {
+        "url": "https://cdnimage.aicodeme.cn/aistudio2api/audios/2026/11/07/aud_EDFPSA5OHXME5JUU6YMTSZHGLW.wav",
+        "leakedCredential": false
+      }
+    ],
+    "errors": []
+  },
+  "regression": {
+    "imageCopyMatches": true,
+    "imageRestored": 2,
+    "videoCopyMatches": true,
+    "nativeControls": true,
+    "playback": {
+      "src": "https://cdnimage.aicodeme.cn/aistudio2api/videos/2026/11/06/vid_6NEQSCONNUZUYVW7KJ5RXN6LAT.mp4",
+      "width": 1280,
+      "height": 720,
+      "duration": 3.029333,
+      "played": true,
+      "seekTime": 1.5
+    },
+    "errors": [],
+    "credentialLeaks": 0
+  },
+  "configuration": {
+    "group_id": 66,
+    "channel_id": 6,
+    "account_id": 2205,
+    "models": [
+      "lyria-3.5",
+      "lyria-3-pro-preview",
+      "lyria-3-clip-preview"
+    ],
+    "price_per_request": 1.2,
+    "template": "aistudio-music-async-v1",
+    "account_concurrency": 1,
+    "retention_days": 15,
+    "live": {
+      "account_id": 2205,
+      "group_id": 66,
+      "models": [
+        {
+          "model": "lyria-3.5",
+          "enabled": true,
+          "operations": [
+            "audio",
+            "chat_music"
+          ],
+          "template_ref": {
+            "id": "aistudio-music-async-v1",
+            "version": 3
+          }
+        },
+        {
+          "model": "lyria-3-pro-preview",
+          "enabled": true,
+          "operations": [
+            "audio",
+            "chat_music"
+          ],
+          "template_ref": {
+            "id": "aistudio-music-async-v1",
+            "version": 3
+          }
+        },
+        {
+          "model": "lyria-3-clip-preview",
+          "enabled": true,
+          "operations": [
+            "audio",
+            "chat_music"
+          ],
+          "template_ref": {
+            "id": "aistudio-music-async-v1",
+            "version": 3
+          }
+        }
+      ],
+      "effective": [
+        {
+          "model": "lyria-3.5",
+          "operations": [
+            "audio",
+            "chat_music"
+          ]
+        },
+        {
+          "model": "lyria-3-pro-preview",
+          "operations": [
+            "audio",
+            "chat_music"
+          ]
+        },
+        {
+          "model": "lyria-3-clip-preview",
+          "operations": [
+            "audio",
+            "chat_music"
+          ]
+        }
+      ],
+      "all_prices": 1.2,
+      "priced_operations": 6,
+      "other_capabilities": [
+        {
+          "model": "gemini-3-pro-image",
+          "enabled": true
+        },
+        {
+          "model": "gemini-3.1-flash-image",
+          "enabled": true
+        },
+        {
+          "model": "gemini-omni-1.1-flash",
+          "enabled": true
+        },
+        {
+          "model": "gemini-nano-banana-2.1",
+          "enabled": false
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "Duration, title, lyrics, style and BPM are prompt instructions. Duration is advisory and output is not cropped or padded.",
+    "Audio and video reference inputs and asynchronous realtime streams are rejected.",
+    "Restart recovery and cleanup are covered by shared engine tests; production failures and expiry were not artificially injected.",
+    "Two initial concurrent sub2api requests were rejected before generation by account concurrency 1. Both models passed when submitted serially."
+  ]
+}
