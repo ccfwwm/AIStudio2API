@@ -513,7 +513,7 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if method == "generateContent" && r.URL.Query().Get("async") == "true" {
-		s.handleGeminiImageTask(w, r, generateRequest, request.GenerationConfig)
+		s.handleGeminiMediaTask(w, r, generateRequest, request.GenerationConfig)
 		return
 	}
 	audio, err := request.GenerationConfig.audioFormat()

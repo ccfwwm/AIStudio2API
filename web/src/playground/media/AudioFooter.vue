@@ -12,8 +12,9 @@ const props = defineProps<{
   runTooltip?: string
   runLabel?: string
   fileName: string
+  downloadManaged?: boolean
 }>()
-const emit = defineEmits<{ run: []; stop: [] }>()
+const emit = defineEmits<{ run: []; stop: []; download: [] }>()
 const { t } = useI18n()
 // defaultTooltip 是运行按钮的悬停提示，带自定文字的按钮（音乐页 Generate）与官网一样不显示提示
 const defaultTooltip = useRunTooltip(() => props.running)
@@ -103,6 +104,7 @@ watch(
           :href="audio"
           :download="fileName"
           :aria-label="t('pg.download')"
+          @click="downloadManaged && ($event.preventDefault(), emit('download'))"
         >
           <UiIcon name="download" :size="20" />
         </a>

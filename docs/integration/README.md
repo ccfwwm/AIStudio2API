@@ -1,6 +1,6 @@
-# 异步图片、视频与 R2
+# 异步图片、视频、音乐与 R2
 
-此版本只修改 AIStudio2API。sub2api 使用本目录中的两个协议模板，源地址填写
+此版本只修改 AIStudio2API。sub2api 使用本目录中的协议模板，源地址填写
 `https://aistudio.aicodeme.xyz`，账号认证填 AIStudio2API 的 API Key。
 媒体适配器拒绝私网 HTTP，不能在模板中使用 Docker 内网地址。
 
@@ -60,6 +60,45 @@ Gemini `predictLongRunning` 同样接入此队列，操作名称、查询格式�
 图片角色支持普通参考及单独的 `first_frame`；`last_frame`、音频参考、视频编辑和续写
 未验证前明确拒绝。不会忽略或近似转换不支持的参数。
 
+## 音乐
+
+`POST /v1/audio/generations`（别名 `/v1/music/generations`）以 HTTP 202 返回
+`aud_` 任务 ID。支持目录中具有 `music_route` 和 `generateContent` 的模型，
+包括 `lyria-3.5`、`lyria-3-pro-preview`、`lyria-3-clip-preview`。
+Gemma 是文本模型，不接受为音乐任务。
+
+```json
+{
+  "model": "lyria-3-clip-preview",
+  "prompt": "温暖、舒缓的钢琴与弦乐，完整结尾",
+  "instrumental": true,
+  "audio_format": "wav",
+  "response_format": "url",
+  "n": 1
+}
+```
+
+`GET /v1/audio/generations` 列出当前 API Key 最近 100 条音乐任务；
+`GET /v1/audio/generations/{id}` 查询轻量状态、R2 URL 和到期时间；
+`/{id}/result` 获取完整 URL／Base64 结果，`/{id}/content` 提供鉴权和 Range 下载。
+所有结果存入 `aistudio2api/audios/`，使用已有独立任务库及 15 天保留与恢复机制。
+PCM 分块先合并并封装为可播放的 WAV，也可通过 `audio_format:"mp3"` 返回 MP3。
+
+统一请求支持 `images`（至多 10 张）、`title`、`lyrics`、`style`、`instrumental`、
+`bpm`、`seed`、`duration`／`seconds`，以及 `response_format:url,b64_json,both`。
+时长（5–300 秒）、标题、歌词、风格和 BPM 作为明确的提示指令进入上游；
+时长是期望值，不保证精确遵循，不裁剪或补齐实际结果。`duration` 优先于 `seconds`。
+`seed` 进入原生生成配置。`n` 固定 1；音频／视频参考、实时流、m4a 明确拒绝。
+
+原生 `generateContent?async=true` 同样支持音乐任务，`/result` 返回 Gemini 候选格式。
+显式启用 `delivery_compat=true` 时，AUDIO／TEXT／两者分别为 Base64／URL／双返回；
+上游仍请求 AUDIO。未开启异步参数的原有 Gemini 接口保持原语义。
+音乐页显示服务端任务历史、状态、URL 与到期时间，刷新后恢复；播放器使用原始 CDN URL，
+下载使用鉴权内容接口。离开页面只停止本地等待，服务端已接收的任务继续执行。
+
+sub2api 导入 `aistudio-music-async-v1.json`，以 audio／chat_music 操作绑定三款模型。
+价格按用户确认统一为 1.2/次；原有图片与视频价格及绑定保留。
+
 ## 幂等与恢复
 
 提交时发送 `Idempotency-Key`。同一 API Key 下相同请求返回同一任务，内容冲突返回 409。
@@ -75,7 +114,7 @@ R2 对象使用 `Cache-Control: no-store`，避免当前 CDN 的浏览器缓存�
 
 ## sub2api
 
-导入并发布两个模板，只绑定目标图片／视频模型；不要覆盖其他供应商绑定。
+导入并发布对应模板，只绑定目标图片／视频／音乐模型；不要覆盖其他供应商绑定。
 模板只从 `output[]` 解析结果，CDN 下载不携带账号 API Key，默认每 5 秒轮询。
 入参使用 sub2api 的统一 `prompt,images` 等字段；原生 Gemini body 直接调用 AIStudio2API。
 sub2api 对外仍返回自身任务和附件链接，原始 CDN URL 可在 AIStudio2API 查询及结果页取得。

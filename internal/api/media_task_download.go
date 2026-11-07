@@ -40,6 +40,10 @@ func mediaExtension(mime string) string {
 		return ".mp4"
 	case "video/webm":
 		return ".webm"
+	case "audio/wav":
+		return ".wav"
+	case "audio/mpeg":
+		return ".mp3"
 	default:
 		return ".png"
 	}

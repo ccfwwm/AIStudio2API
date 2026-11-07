@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
@@ -19,9 +19,10 @@ import MusicComposer from './MusicComposer.vue'
 import RealtimeMusic from './RealtimeMusic.vue'
 import RealtimeMusicSettings from './RealtimeMusicSettings.vue'
 import SttButton from './SttButton.vue'
+import MediaURL from './MediaURL.vue'
 import { readImage } from './api'
 import {
-  musicCode,
+  asyncMusicCode,
   musicCodeOptions,
   realtimeMusicCode,
   type MusicCodeLanguage,
@@ -137,7 +138,13 @@ watch(toggle, (element, previous) => {
 // realtime 表示所选模型只支持实时音乐会话
 const realtime = computed(() => currentModel.value?.methods.includes('bidiGenerateMusic') ?? false)
 const realtimeMusic = useRealtimeMusic()
-const canRun = computed(() => currentModel.value !== undefined && state.prompt.trim() !== '')
+const canRun = computed(
+  () =>
+    store.config.value !== null &&
+    currentModel.value !== undefined &&
+    state.prompt.trim() !== '' &&
+    !['queued', 'in_progress', 'unknown'].includes(state.task?.status ?? ''),
+)
 const fileName = computed(() => {
   const name = state.title.trim() || state.audio?.name || 'music'
   return /\.(wav|mp3)$/.test(name)
@@ -203,7 +210,7 @@ function code(language: MusicCodeLanguage): string {
       prompts: realtimeMusic.activePrompts(),
       config: realtimeMusic.configFrame(),
     })
-  return musicCode(language, {
+  return asyncMusicCode(language, {
     baseURL: window.location.origin,
     model: state.model,
     prompt: state.prompt,
@@ -212,13 +219,39 @@ function code(language: MusicCodeLanguage): string {
 }
 
 watch(
-  () => store.models.value,
-  () => music.ensureModel(typeof route.query.model === 'string' ? route.query.model : undefined),
+  [() => store.models.value, () => route.query.model],
+  () => {
+    music.ensureModel(typeof route.query.model === 'string' ? route.query.model : undefined)
+    void music.restore()
+  },
   { immediate: true },
 )
 watch(() => state.view, placeIndicator, { flush: 'post' })
+watch(
+  () => store.config.value?.proxy_api_key,
+  (key, previous) => {
+    if (key === undefined) return
+    if (previous !== undefined && key !== previous) music.resetOwner()
+    void music.restore()
+  },
+  { immediate: true },
+)
+let taskTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  taskTimer = setInterval(() => {
+    if (
+      state.tasks.some(
+        (task) =>
+          ['queued', 'in_progress'].includes(task.status) ||
+          (task.status === 'completed' && task.expires_at && task.expires_at <= Date.now() / 1000),
+      )
+    )
+      void music.restore()
+  }, 5000)
+})
 onUnmounted(() => {
   music.stop()
+  clearInterval(taskTimer)
   toggleResize.disconnect()
 })
 </script>
@@ -351,6 +384,22 @@ onUnmounted(() => {
     </div>
 
     <p v-if="state.error" role="alert" class="music-error">{{ logText(state.error) }}</p>
+    <section v-if="!realtime && state.tasks.length" class="music-tasks" aria-label="音乐异步任务">
+      <p>音乐在后台生成，刷新后可恢复。文件保留 15 天，以到期时间为准。</p>
+      <article v-for="task in state.tasks" :key="task.id" class="music-task">
+        <button type="button" ms-button @click="music.selectTask(task)">
+          {{ task.model }} · {{ task.status }} · {{ task.stage }}
+        </button>
+        <small>{{ task.id }}</small>
+        <p v-if="task.error" role="alert">{{ task.error.code }}：{{ task.error.message }}</p>
+        <template v-if="task.status === 'completed' && task.url">
+          <MediaURL :url="task.url" :expires-at="task.expires_at" />
+          <button type="button" ms-button @click="music.downloadTask(task)">下载音乐</button>
+        </template>
+        <p v-else-if="task.status === 'expired'">音乐结果已过期</p>
+        <p v-else-if="task.status === 'unknown'">生成状态待核实，请勿重复提交。</p>
+      </article>
+    </section>
     <AudioFooter
       v-if="state.editing && !realtime"
       :audio="state.audio?.url ?? ''"
@@ -358,8 +407,10 @@ onUnmounted(() => {
       :can-run="canRun"
       :run-label="t('pg.generate')"
       :file-name="fileName"
+      :download-managed="!!state.task && !state.audio?.sample"
       @run="music.run()"
       @stop="music.stop()"
+      @download="state.task && music.downloadTask(state.task)"
     >
       <template #title>
         <input
@@ -410,6 +461,21 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.music-tasks {
+  padding: 16px 24px;
+  overflow: auto;
+  max-height: 45vh;
+}
+.music-task {
+  padding: 12px;
+  margin-top: 12px;
+  border: 1px solid var(--color-v3-outline-var);
+  border-radius: 8px;
+}
+.music-task small {
+  display: block;
+  overflow-wrap: anywhere;
+}
 .toggle-group {
   position: relative;
   display: flex;

@@ -131,6 +131,8 @@ func (s *Store) Submit(ctx context.Context, owner, idem, kind, model string, pay
 	id := "img_" + rand.Text()
 	if kind == "video" {
 		id = "vid_" + rand.Text()
+	} else if kind == "audio" {
+		id = "aud_" + rand.Text()
 	}
 	if err := atomicWrite(s.path(id, ".request"), payload); err != nil {
 		return Task{}, err
