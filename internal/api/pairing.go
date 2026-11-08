@@ -24,7 +24,7 @@ type PairingToken struct {
 // AccountStateInput 是远程配对上传或管理端 Cookie 导入的账户认证状态与 Camoufox 指纹
 type AccountStateInput struct {
 	Label        string                `json:"label"`
-	Proxy        string                `json:"-"`
+	Proxy        string                `json:"proxy,omitempty"`
 	Locale       string                `json:"locale"`
 	Timezone     string                `json:"timezone"`
 	AuthUser     int                   `json:"auth_user"`

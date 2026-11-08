@@ -1201,7 +1201,7 @@ async function refreshAllAccounts(): Promise<void> {
               class="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 lg:flex-nowrap"
             >
               <button
-                v-if="account.state === 'auth_required'"
+                v-if="account.state === 'auth_required' || account.device_bound"
                 class="rounded bg-green-600 px-3 py-1 text-xs text-white transition hover:bg-green-500 disabled:opacity-50"
                 type="button"
                 :disabled="

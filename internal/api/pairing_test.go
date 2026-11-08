@@ -25,13 +25,16 @@ func TestAccountSessionUpdateRequiresAdminAuthentication(t *testing.T) {
 	admin := &pairingAdmin{}
 	handler := NewHandler(nil, Config{Admin: admin, AdminAuthEnabled: true, AdminUsername: "admin", AdminPassword: "fixture"})
 	path := "/api/accounts/fixture@example.invalid/session"
-	body := `{"auth_user":0,"storage_state":{"cookies":[],"origins":[]}}`
+	body := `{"auth_user":0,"proxy":"http://127.0.0.1:8080","storage_state":{"cookies":[],"origins":[]}}`
 	if got := authExchange(handler, "PUT", path, body); got.Code != http.StatusUnauthorized || len(admin.imported) != 0 {
 		t.Fatal("session replacement accepted an unauthenticated request")
 	}
 	login := authExchange(handler, "POST", "/api/auth/login", `{"username":"admin","password":"fixture"}`)
 	if got := authExchange(handler, "PUT", path, body, login.Result().Cookies()...); got.Code != http.StatusOK || len(admin.imported) != 1 {
 		t.Fatalf("authenticated session update returned %d", got.Code)
+	}
+	if admin.imported[0].Proxy != "http://127.0.0.1:8080" {
+		t.Fatal("session update did not forward the account proxy")
 	}
 	if got := authExchange(handler, "PUT", path, "{", login.Result().Cookies()...); got.Code != http.StatusBadRequest || len(admin.imported) != 1 {
 		t.Fatal("invalid input reached session replacement")
@@ -93,7 +96,7 @@ func TestPairingTokenAccount(t *testing.T) {
 		if token != "" {
 			header.Set("Authorization", "Bearer "+token)
 		}
-		body := `{"label":"a@example.com","locale":"en-US","timezone":"UTC","storage_state":{"cookies":[],"origins":[]},"fingerprint":{"config":{"a":1}}}`
+		body := `{"label":"a@example.com","locale":"en-US","timezone":"UTC","proxy":"http://127.0.0.1:8080","storage_state":{"cookies":[],"origins":[]},"fingerprint":{"config":{"a":1}}}`
 		return serve("POST", "/api/pairing/accounts", body, header).Code
 	}
 	if response := serve("GET", "/api/pairing", "", session); response.Code != http.StatusNotFound {
@@ -125,7 +128,7 @@ func TestPairingTokenAccount(t *testing.T) {
 	if code := upload(second); code != http.StatusCreated {
 		t.Fatalf("新令牌上传 = %d", code)
 	}
-	if len(admin.imported) != 3 || admin.imported[0].Label != "a@example.com" || string(admin.imported[0].Fingerprint) != `{"config":{"a":1}}` {
+	if len(admin.imported) != 3 || admin.imported[0].Label != "a@example.com" || string(admin.imported[0].Fingerprint) != `{"config":{"a":1}}` || admin.imported[0].Proxy != "http://127.0.0.1:8080" {
 		t.Fatalf("导入内容 = %+v", admin.imported)
 	}
 }

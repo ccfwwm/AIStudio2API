@@ -17,6 +17,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
+	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
 // UpdateAccountSession replaces only the session of the verified Google account;
@@ -33,11 +34,18 @@ func (admin *runtimeAdmin) UpdateAccountSession(ctx context.Context, accountID s
 	if input.AuthUser < 0 || input.AuthUser >= 10 {
 		return api.AdminAccount{}, invalidAccount(fmt.Errorf("auth_user 无效"))
 	}
+	proxy := account.EffectiveProxy(admin.globalProxy)
+	if requestedProxy := strings.TrimSpace(input.Proxy); requestedProxy != "" {
+		if err := config.ValidateProxy(requestedProxy); err != nil {
+			return api.AdminAccount{}, invalidAccount(err)
+		}
+		proxy = requestedProxy
+	}
 	verify := admin.verifySession
 	if verify == nil {
 		verify = chromeauth.VerifyAuthUser
 	}
-	verification, err := verify(ctx, &state, account.EffectiveProxy(admin.globalProxy), input.AuthUser)
+	verification, err := verify(ctx, &state, proxy, input.AuthUser)
 	if err != nil {
 		return api.AdminAccount{}, invalidAccount(fmt.Errorf("验证新会话失败: %w", err))
 	}
@@ -56,6 +64,9 @@ func (admin *runtimeAdmin) UpdateAccountSession(ctx context.Context, accountID s
 	current.Cookies, current.Origins = state.Cookies, state.Origins
 	config := lease.Account().Config
 	config.AuthUser = input.AuthUser
+	if requestedProxy := strings.TrimSpace(input.Proxy); requestedProxy != "" {
+		config.Proxy = requestedProxy
+	}
 	update, err := admin.workers.prepareUpdate(account, config)
 	if err != nil {
 		return api.AdminAccount{}, err
