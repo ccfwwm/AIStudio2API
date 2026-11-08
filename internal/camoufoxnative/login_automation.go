@@ -22,6 +22,44 @@ const loginPageSnapshotExpression = `JSON.stringify({
 
 const loginChoiceSelector = `button, [role="button"], [role="link"], [role="option"], [role="radio"], [role="menuitem"], a, li, [tabindex], [data-challengeid], [data-challengetype]`
 
+const loginQueryHelpers = `
+  const deepQuery = (selector) => {
+    const matches = [];
+    const visit = root => {
+      matches.push(...root.querySelectorAll(selector));
+      for (const element of root.querySelectorAll('*')) {
+        if (element.shadowRoot) visit(element.shadowRoot);
+      }
+    };
+    visit(document);
+    return matches;
+  };
+  const visible = element => element.checkVisibility({visibilityProperty: true});
+`
+
+const loginChoiceTargetFunction = `(selector, pattern) => {` + loginQueryHelpers + `
+  const expression = new RegExp(pattern, 'i');
+  const actionable = 'button, [role="button"], [role="link"], [role="option"], [role="radio"], [role="menuitem"], a, [tabindex], [data-challengeid], [data-challengetype]';
+  const parentAcrossShadow = element => element.parentElement || element.getRootNode()?.host || null;
+  const textOf = element => [element.innerText, element.textContent, element.getAttribute('aria-label'), element.getAttribute('data-challengetype')].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+  const matched = deepQuery(selector).filter(element => visible(element) && expression.test(textOf(element)));
+  matched.sort((left, right) => textOf(left).length - textOf(right).length);
+  for (const element of matched) {
+    let target = element;
+    for (let parent = element; parent; parent = parentAcrossShadow(parent)) {
+      if (parent.matches?.(actionable)) {
+        target = parent;
+        break;
+      }
+    }
+    if (!visible(target)) continue;
+    target.scrollIntoView({block: 'center', inline: 'center'});
+    const box = target.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0) return JSON.stringify({x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2)});
+  }
+  return '';
+}`
+
 type loginPageSnapshot struct {
 	URL   string `json:"url"`
 	Body  string `json:"body"`
@@ -218,8 +256,8 @@ func preferredVerificationOption(body string, hasTOTP bool) string {
 }
 
 func (session *loginSession) fillLoginInput(ctx context.Context, selector, value string) (bool, error) {
-	result, err := session.client.callFunction(ctx, session.contextID, `(selector, value) => {
-  const input = [...document.querySelectorAll(selector)].find(item => item.checkVisibility({visibilityProperty: true}));
+	result, err := session.client.callFunction(ctx, session.contextID, `(selector, value) => {`+loginQueryHelpers+`
+  const input = deepQuery(selector).find(item => visible(item));
   if (!input || input.disabled || input.readOnly) return false;
   input.focus();
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -238,7 +276,7 @@ func (session *loginSession) fillLoginInput(ctx context.Context, selector, value
 }
 
 func (session *loginSession) submitLoginInput(ctx context.Context, selectors string) error {
-	clicked, err := session.client.pointer(ctx, session.contextID, selectors, `^(next|下一步|continue|继续|verify|验证)$`, true)
+	clicked, err := session.clickLoginSelector(ctx, selectors, `^(next|下一步|continue|继续|verify|验证)$`)
 	if err != nil {
 		return fmt.Errorf("提交 Google 登录表单: %w", err)
 	}
@@ -259,26 +297,48 @@ func (session *loginSession) submitLoginInput(ctx context.Context, selectors str
 }
 
 func (session *loginSession) clickLoginText(ctx context.Context, pattern string) (bool, error) {
-	found, err := session.client.pointer(ctx, session.contextID, loginChoiceSelector, pattern, true)
+	return session.clickLoginSelector(ctx, loginChoiceSelector, pattern)
+}
+
+func (session *loginSession) clickLoginSelector(ctx context.Context, selector, pattern string) (bool, error) {
+	located, err := session.client.callFunctionString(ctx, session.contextID, loginChoiceTargetFunction, selector, pattern)
 	if err != nil && retryablePageEvaluation(err) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("操作 Google 登录选项: %w", err)
 	}
-	if found {
-		if err := waitContext(ctx, 1200*time.Millisecond); err != nil {
-			return false, err
-		}
+	if located == "" {
+		return false, nil
 	}
-	return found, nil
+	var target struct {
+		X int `json:"x"`
+		Y int `json:"y"`
+	}
+	if err := json.Unmarshal([]byte(located), &target); err != nil {
+		return false, fmt.Errorf("解析 Google 登录选项位置: %w", err)
+	}
+	_, err = session.client.command(ctx, "input.performActions", map[string]any{
+		"context": session.contextID,
+		"actions": []map[string]any{{
+			"type": "pointer", "id": "mouse", "parameters": map[string]any{"pointerType": "mouse"},
+			"actions": []map[string]any{{"type": "pointerMove", "x": target.X, "y": target.Y, "duration": 120}, {"type": "pointerDown", "button": 0}, {"type": "pause", "duration": 60}, {"type": "pointerUp", "button": 0}},
+		}},
+	})
+	if err != nil {
+		return false, fmt.Errorf("点击 Google 登录选项: %w", err)
+	}
+	if err := waitContext(ctx, 1200*time.Millisecond); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (session *loginSession) clickLoginAccount(ctx context.Context, email string) (bool, error) {
 	encoded, _ := json.Marshal(strings.ToLower(strings.TrimSpace(email)))
-	expression := fmt.Sprintf(`([...document.querySelectorAll('[data-identifier], [data-email]')].find(item =>
-  item.checkVisibility({visibilityProperty: true}) &&
-  [item.getAttribute('data-identifier'), item.getAttribute('data-email')].some(value => (value || '').toLowerCase() === %s)))`, encoded)
+	expression := fmt.Sprintf(`(function() {`+loginQueryHelpers+` return deepQuery('[data-identifier], [data-email]').find(item =>
+  visible(item) &&
+  [item.getAttribute('data-identifier'), item.getAttribute('data-email')].some(value => (value || '').toLowerCase() === %s)); })()`, encoded)
 	err := session.click(ctx, session.contextID, expression)
 	if errors.Is(err, errElementMissing) {
 		return false, nil
