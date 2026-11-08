@@ -130,6 +130,7 @@ export const messages = {
   'accounts.deviceBound':
     'Cookie 带 __Secure-1PSIDRTS，会话绑定原设备，导入的副本约 2 小时内失效；长期使用请用“浏览器登录”添加',
   'accounts.deviceBoundRenewalActive': '原电脑最近 45 分钟内已续签',
+  'accounts.deviceBoundRenewalNotRequired': '当前会话无设备绑定，无需原电脑续签',
   'accounts.deviceBoundRenewalStale':
     '原电脑最近 45 分钟未续签；请检查助手和该账号 Chrome，服务器副本可能在约 2 小时内失效',
   'accounts.browserScanning': '正在查找浏览器…',

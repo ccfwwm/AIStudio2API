@@ -144,6 +144,8 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.deviceBound':
     'Cookie に __Secure-1PSIDRTS が含まれ、セッションは元の端末に紐付いています。インポートしたコピーは約 2 時間以内に無効になります。長く使う場合は「ブラウザでログイン」で追加してください。',
   'accounts.deviceBoundRenewalActive': '過去 45 分以内に元のパソコンから更新済み',
+  'accounts.deviceBoundRenewalNotRequired':
+    'このセッションは端末に紐付いていないため、元のパソコンでの更新は不要です',
   'accounts.deviceBoundRenewalStale':
     '元のパソコンから 45 分間更新されていません。アシスタントとこのアカウントの Chrome プロファイルを確認してください。サーバー上のコピーは約 2 時間で無効になる可能性があります。',
   'accounts.browserScanning': 'ブラウザを検索中…',

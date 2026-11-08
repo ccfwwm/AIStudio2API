@@ -256,8 +256,13 @@ function accountSummary(account: Account): string {
   ].join(' · ')
 }
 
-function hasRecentPairingRenewal(account: Account): boolean {
+function accountCanUseSession(account: Account): boolean {
   if (!account.enabled || !['ready', 'busy', 'cooldown'].includes(account.state)) return false
+  return true
+}
+
+function hasRecentPairingRenewal(account: Account): boolean {
+  if (!accountCanUseSession(account)) return false
   const renewedAt = Date.parse(account.pairing_renewed_at ?? '')
   if (!Number.isFinite(renewedAt)) return false
   const age = pairingRenewalNow.value - renewedAt
@@ -1164,6 +1169,12 @@ async function refreshAllAccounts(): Promise<void> {
                 </span>
                 <span v-else-if="account.device_bound" class="block text-xs text-amber-500">
                   {{ t('accounts.deviceBoundRenewalStale') }}
+                </span>
+                <span
+                  v-else-if="accountCanUseSession(account)"
+                  class="block text-xs text-green-400"
+                >
+                  {{ t('accounts.deviceBoundRenewalNotRequired') }}
                 </span>
               </div>
             </div>

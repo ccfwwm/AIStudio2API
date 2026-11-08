@@ -144,6 +144,8 @@ export const messages: Record<TranslationKey, string> = {
     'Diese Cookies enthalten __Secure-1PSIDRTS: Die Sitzung ist an das ursprüngliche Gerät gebunden, die importierte Kopie läuft nach etwa 2 Stunden ab. Für die dauerhafte Nutzung das Konto mit „Im Browser anmelden“ hinzufügen.',
   'accounts.deviceBoundRenewalActive':
     'In den letzten 45 Minuten vom ursprünglichen Computer erneuert',
+  'accounts.deviceBoundRenewalNotRequired':
+    'Diese Sitzung ist nicht gerätegebunden; keine Erneuerung vom ursprünglichen Computer nötig',
   'accounts.deviceBoundRenewalStale':
     'Seit 45 Minuten keine Erneuerung vom ursprünglichen Computer. Prüfen Sie den Helfer und das Chrome-Profil dieses Kontos; die Serverkopie kann in etwa 2 Stunden ablaufen.',
   'accounts.browserScanning': 'Browser werden gesucht…',

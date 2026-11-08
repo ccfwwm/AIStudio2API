@@ -141,6 +141,8 @@ export const messages: Record<TranslationKey, string> = {
     'These cookies include __Secure-1PSIDRTS, so the session is bound to the original device and the imported copy expires within about 2 hours. For long-term use, add the account with "Sign in with browser".',
   'accounts.deviceBoundRenewalActive':
     'Renewed from the original computer within the last 45 minutes',
+  'accounts.deviceBoundRenewalNotRequired':
+    'This session is not device-bound; no original-computer renewal is needed',
   'accounts.deviceBoundRenewalStale':
     'No renewal from the original computer in 45 minutes. Check its helper and this account’s Chrome profile; the server copy may expire in about 2 hours.',
   'accounts.browserScanning': 'Looking for browsers…',
