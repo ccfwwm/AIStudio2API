@@ -111,8 +111,25 @@ jobs:
           key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
       - name: Install Windows C Compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          repository=mstorsjo/llvm-mingw
+          tag=20261020
+          name="llvm-mingw-$tag-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          release="$(gh api "repos/$repository/releases/tags/$tag")"
+          asset_id="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .id' <<< "$release" | head -n 1)"
+          if [[ -z "$asset_id" || "$asset_id" == null ]]; then
+            echo "Release asset not found: $repository/$tag/$name" >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/$name"
+          for attempt in 1 2 3 4 5; do
+            if gh api --header 'Accept: application/octet-stream' "repos/$repository/releases/assets/$asset_id" > "$archive"; then break; fi
+            if [[ "$attempt" == 5 ]]; then exit 1; fi
+            sleep 2
+          done
+          tar -xJ -f "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/static-libraries
         with:
