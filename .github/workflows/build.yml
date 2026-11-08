@@ -69,7 +69,8 @@ jobs:
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
-          name="aistudio2api-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+          safe_ref_name="${GITHUB_REF_NAME//\//-}"
+          name="aistudio2api-${safe_ref_name}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
           mv bin/aistudio2api "dist/$name/"
           tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=15 -si "dist/$name.tar.gz" > /dev/null
@@ -131,7 +132,8 @@ jobs:
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
-          name="aistudio2api-${GITHUB_REF_NAME}-windows-amd64"
+          safe_ref_name="${GITHUB_REF_NAME//\//-}"
+          name="aistudio2api-${safe_ref_name}-windows-amd64"
           mkdir -p "dist/$name"
           mv bin/aistudio2api.exe "dist/$name/"
           (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=15 "$name.zip" "$name" > /dev/null)
