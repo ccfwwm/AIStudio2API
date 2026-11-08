@@ -1,11 +1,27 @@
-# 原设备浏览器会话续签
+# 独立会话导入与设备绑定会话续签
 
-Chrome 导出的 Google 登录态可能包含 `__Secure-1PSIDRTS` 或 `__Secure-3PSIDRTS` 设备绑定标记。长期 Cookie 的 `expires` 尚未到期，不代表拷贝到服务器的会话仍可使用。原浏览器仍然正常、服务器副本返回 401，可以同时发生。Cookie 导出不包含可在其他设备独立使用的设备绑定私钥。
+## 当前默认：本地 Python + Camoufox
 
-管理接口 `PUT /api/accounts/{id}/session` 接受与配对导入相同的 `storage_state` 和 `auth_user`。该接口必须通过管理员会话鉴权及原有 same-origin 检查；普通 API Key 和配对令牌不能调用。写入前从 AI Studio 页面核实实际 Google 邮箱，并验证模型目录可读取；邮箱不一致时拒绝，保留原账户。写入时等待该账户的活动请求释放，仅重建该账户 Worker，保持启用状态、固定出口、语言、时区、资源绑定和媒体任务不变。成功后记录 `pairing_renewed_at`，账号摘要包含 `device_bound`。
+本地助手 `google-pro-helper/batch` 的第 6 步现在由 Python 通过 WebDriver BiDi 直接调用本机 Camoufox，完成 Google 登录、AI Studio 启用和 Drive 授权。它上传 Cookie、localStorage 和完整指纹，不需要 AIStudio2API 主程序 EXE，也不执行套餐购买、绑卡或退订。
 
-`google-pro-helper/batch` 的第 6 步对设备绑定或失效的同邮箱账户使用该接口原地更新。控制台以原 Windows 用户、原独立 Chrome 资料目录和账号代理定期打开 AI Studio，由 Chrome 自身完成设备绑定续签，导出当前会话再上传。默认间隔 20 分钟，临时失败 2 分钟后重试；控制台重启后恢复保存的到期计划。已有账号浏览器在使用时等待，不关闭用户的浏览器，不创建替代资料目录；这条路径不执行订阅步骤。
+新账号通过配对接口注册；同邮箱账号通过 `PUT /api/accounts/{id}/session` 原地更新。上传前核对邮箱及认证 Cookie，拒绝带设备绑定标记的会话；远端启用、有模型且明确返回 `device_bound=false` 后才算成功，并关闭本机定期续签。Google 密码与 TOTP 不上传；本机代理不继承到远端，已有远端出口设置保留。
 
-控制台保存的管理员密码沿用 Windows DPAPI；续签结果仅保存状态、时间、错误码等摘要，不保存额外 Cookie、设备密钥或明文令牌。平台已删除或禁用账号时停止自动续签，不自动重建或启用。
+详细接口、运行依赖、同步时序和部署说明见 [本地助手文档](https://github.com/ccfwwm/google-pro-helper/blob/main/batch/docs/同步原理与部署维护.md)。
 
-原电脑离线、控制台关闭、原资料目录被删除或 Google 要求人工登录时，自动续签无法保证持续有效。账号页保留真实认证失败状态，并显示设备绑定说明；此时需在原浏览器完成验证后重新执行第 6 步，或使用隔离浏览器重新登录建立独立会话。
+## 原地更新接口
+
+`PUT /api/accounts/{id}/session` 接受配对导入的 `storage_state`、`auth_user` 和指纹等会话数据，必须通过管理员鉴权及 same-origin 检查；普通 API Key 和配对令牌不能调用。写入前核实 AI Studio 实际邮箱和模型目录；邮箱不符时保留原账号。
+
+更新等待该账户活动请求释放，只重建该账户 Worker，保留启用状态、固定出口、资源绑定和历史媒体任务。成功后记录 `pairing_renewed_at`；账号摘要提供 `device_bound`。
+
+## 旧 Chrome 设备绑定会话
+
+Chrome 导出可能包含 `__Secure-1PSIDRTS` / `__Secure-3PSIDRTS`。长期 Cookie 未过期不代表服务器副本可用；Cookie 导出不包含原设备私钥，因此本机正常、服务器返回 401 可以同时发生。
+
+旧账号保留原设备 Chrome 续签兼容路径：原 Windows 用户、原独立资料和账号代理打开 AI Studio，再上传已续签会话。默认 20 分钟，失败 2 分钟后重试；仅处理目标资料的占用，避免影响其他资料。迁移到独立 Camoufox 会话后不再运行该定期路径，也不使用 Chrome Cookie 覆盖独立会话。
+
+## 有效性边界
+
+独立会话不依赖原 Chrome 或本机助手持续在线，但 Google 仍可撤销会话。凭据错误、CAPTCHA、强制安全验证、邮箱不符、状态不明或远端不可用时停止并保留错误，不能以上传成功代替可用性验证。失效后重新运行同邮箱“Camoufox 登录并同步”，不删除账号重建。
+
+管理员密码在助手使用 Windows DPAPI 保存；Google 密码、TOTP 仍属于本机敏感配置，不能认为全部已加密。配置、资料、截图和日志不提交仓库。
