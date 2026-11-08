@@ -45,6 +45,23 @@ type PairingRenewalInput struct {
 	Cookies []aistudio.StateCookie `json:"cookies"`
 }
 
+// handleUpdateAccountSession refreshes an existing account through the authenticated
+// admin boundary. The runtime verifies the Google identity before replacing state.
+func (s *server) handleUpdateAccountSession(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var input AccountStateInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "Invalid account state")
+		return
+	}
+	account, err := s.config.Admin.UpdateAccountSession(r.Context(), r.PathValue("id"), input)
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]AdminAccount{"account": account})
+}
+
 // pairingTokens 保存当前唯一有效的配对令牌
 type pairingTokens struct {
 	mu      sync.Mutex

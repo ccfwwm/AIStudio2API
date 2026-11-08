@@ -35,6 +35,7 @@ type generationAdmin interface {
 	ImportChromeAccounts(context.Context, api.ChromeImportInput) ([]api.AdminAccount, error)
 	ImportAccountState(context.Context, api.AccountStateInput) (api.AdminAccount, error)
 	RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (api.AdminAccount, error)
+	UpdateAccountSession(context.Context, string, api.AccountStateInput) (api.AdminAccount, error)
 	UpdateAccount(context.Context, string, api.AccountInput) (api.AdminAccount, error)
 	DeleteAccount(context.Context, string) error
 	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
@@ -482,6 +483,12 @@ func (manager *runtimeManager) ImportAccountState(ctx context.Context, input api
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	return manager.current.admin.ImportAccountState(ctx, input)
+}
+
+func (manager *runtimeManager) UpdateAccountSession(ctx context.Context, accountID string, input api.AccountStateInput) (api.AdminAccount, error) {
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	return manager.current.admin.UpdateAccountSession(ctx, accountID, input)
 }
 
 // RenewAccountCookies 在当前生成服务以配对续签凭据替换账户的会话 Cookie

@@ -70,18 +70,24 @@ type exportedCookie struct {
 	HTTPOnly       bool     `json:"httpOnly"`
 	Secure         bool     `json:"secure"`
 	SameSite       string   `json:"sameSite"`
+	PartitionKey   string   `json:"partitionKey,omitempty"`
 }
 
 // parseCookieJSON 解析 Cookie 数组或带 cookies 与 origins 字段的 storage state
 func parseCookieJSON(text string) (StorageState, error) {
 	var exported []exportedCookie
 	var origins []StorageOrigin
+	var state StorageState
 	if strings.HasPrefix(text, "{") {
 		var document struct {
 			Cookies []exportedCookie `json:"cookies"`
 			Origins []StorageOrigin  `json:"origins"`
 		}
 		if err := json.Unmarshal([]byte(text), &document); err != nil {
+			return StorageState{}, fmt.Errorf("Cookie JSON 无效: %w", err)
+		}
+		// Preserve renewal credentials and source metadata in full storage-state exports.
+		if err := json.Unmarshal([]byte(text), &state); err != nil {
 			return StorageState{}, fmt.Errorf("Cookie JSON 无效: %w", err)
 		}
 		exported, origins = document.Cookies, document.Origins
@@ -108,6 +114,7 @@ func parseCookieJSON(text string) (StorageState, error) {
 		cookies = append(cookies, StateCookie{
 			Name: item.Name, Value: item.Value, Domain: item.Domain, Path: path, Expires: expires,
 			HTTPOnly: item.HTTPOnly, Secure: item.Secure, SameSite: cookieSameSite(item.SameSite),
+			PartitionKey: item.PartitionKey,
 		})
 	}
 	googleOrigins := make([]StorageOrigin, 0, len(origins))
@@ -116,7 +123,8 @@ func parseCookieJSON(text string) (StorageState, error) {
 			googleOrigins = append(googleOrigins, origin)
 		}
 	}
-	return StorageState{Cookies: cookies, Origins: googleOrigins}, nil
+	state.Cookies, state.Origins = cookies, googleOrigins
+	return state, nil
 }
 
 // cookieSameSite 把扩展导出的 SameSite 取值转为 storage state 写法

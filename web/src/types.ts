@@ -33,6 +33,8 @@ export interface Account {
   message: string
   // pairing_renewed_at 是远程添加的账户最近一次由原电脑续签的时间
   pairing_renewed_at?: string
+  // Device-bound Google sessions require renewal on the original device.
+  device_bound?: boolean
 }
 
 interface ProxyPoolEntry {

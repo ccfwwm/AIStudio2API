@@ -11,11 +11,86 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
 )
+
+// UpdateAccountSession replaces only the session of the verified Google account;
+// account settings, resource bindings and media jobs keep their existing identity.
+func (admin *runtimeAdmin) UpdateAccountSession(ctx context.Context, accountID string, input api.AccountStateInput) (api.AdminAccount, error) {
+	account, err := admin.pool.Account(accountID)
+	if err != nil {
+		return api.AdminAccount{}, accountOperationError(err)
+	}
+	state := input.StorageState
+	if err := state.Validate(); err != nil {
+		return api.AdminAccount{}, invalidAccount(err)
+	}
+	if input.AuthUser < 0 || input.AuthUser >= 10 {
+		return api.AdminAccount{}, invalidAccount(fmt.Errorf("auth_user 无效"))
+	}
+	verify := admin.verifySession
+	if verify == nil {
+		verify = chromeauth.VerifyAuthUser
+	}
+	verification, err := verify(ctx, &state, account.EffectiveProxy(admin.globalProxy), input.AuthUser)
+	if err != nil {
+		return api.AdminAccount{}, invalidAccount(fmt.Errorf("验证新会话失败: %w", err))
+	}
+	if !strings.EqualFold(strings.TrimSpace(verification.Email), account.ID) {
+		return api.AdminAccount{}, invalidAccount(fmt.Errorf("新会话的 Google 邮箱与目标账户不一致"))
+	}
+	lease, err := admin.pool.AcquireAccount(ctx, account.ID)
+	if err != nil {
+		return api.AdminAccount{}, accountOperationError(err)
+	}
+	defer lease.Release()
+	account = lease.Account()
+	// Browser exports contain cookies and localStorage, not portable device keys.
+	// Retain the account's existing extension instead of accepting new source claims.
+	current := lease.Account().StorageState
+	current.Cookies, current.Origins = state.Cookies, state.Origins
+	config := lease.Account().Config
+	config.AuthUser = input.AuthUser
+	update, err := admin.workers.prepareUpdate(account, config)
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			update.Discard()
+		}
+	}()
+	if err := lease.SaveStorageState(current); err != nil {
+		return api.AdminAccount{}, err
+	}
+	if err := lease.SaveConfig(config); err != nil {
+		return api.AdminAccount{}, err
+	}
+	update.Commit()
+	committed = true
+	if err := admin.service.changeModels(func() error { return admin.pool.MarkReady(account.ID) }); err != nil {
+		return api.AdminAccount{}, err
+	}
+	renewal, err := readPairingRenewal(account.Directory)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return api.AdminAccount{}, err
+	}
+	renewal.RenewedAt = time.Now().UTC()
+	if err := writePairingRenewal(account.Directory, renewal); err != nil {
+		return api.AdminAccount{}, err
+	}
+	if err := lease.Release(); err != nil {
+		return api.AdminAccount{}, err
+	}
+	admin.requests.log(account.Config.Label, "INFO", "账户由原浏览器更新会话 | Google 邮箱和模型目录已验证")
+	return admin.account(account.ID)
+}
 
 // pairingRenewalName 是账户目录中保存配对续签凭据摘要与最近续签时间的文件
 const pairingRenewalName = "pairing-renewal.json"

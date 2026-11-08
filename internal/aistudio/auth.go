@@ -71,6 +71,18 @@ type StorageState struct {
 	extra   map[string]json.RawMessage
 }
 
+// DeviceBoundSession reports Google's device-bound session marker, including expired
+// short-lived markers: expiry does not make a copied session independently renewable.
+func (s StorageState) DeviceBoundSession() bool {
+	for _, cookie := range s.Cookies {
+		if (cookie.Name == "__Secure-1PSIDRTS" || cookie.Name == "__Secure-3PSIDRTS") &&
+			cookie.Value != "" && cookieDomainMatches(cookie.Domain, "aistudio.google.com") {
+			return true
+		}
+	}
+	return false
+}
+
 // AuthSource 记录认证状态的来源
 type AuthSource struct {
 	Browser string `json:"browser"`

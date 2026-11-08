@@ -327,6 +327,7 @@ type AccountStatus struct {
 	LastUsed    *time.Time               `json:"last_used,omitempty"`
 	Message     string                   `json:"message,omitempty"`
 	Directory   string                   `json:"-"`
+	DeviceBound bool                     `json:"device_bound"`
 }
 
 // AccountSelection 描述账户调度所需的能力或粘性条件
@@ -2427,6 +2428,7 @@ func (p *AccountPool) Status() []AccountStatus {
 			Cooldowns:   cloneCooldowns(account.runtime.Cooldowns),
 			Message:     message,
 			Directory:   account.Directory,
+			DeviceBound: account.StorageState.DeviceBoundSession(),
 		}
 		if !account.LastUsed.IsZero() {
 			status.LastUsed = timePointer(account.LastUsed)
