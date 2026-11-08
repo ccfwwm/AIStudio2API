@@ -51,6 +51,7 @@ var configKeys = [...]string{
 	"MEDIA_OUTPUT",
 	"MEDIA_BASE_URL",
 	"AUTO_START",
+	"HIDE_DOCK_ICON",
 	"REQUEST_BODY_LOG",
 	"LOG_FILE",
 	"LOG_MAX_TOTAL_MB",
@@ -114,6 +115,7 @@ type Config struct {
 	MediaTaskWorkers       int
 	MediaRetentionDays     int
 	AutoStart              bool
+	HideDockIcon           bool
 	RequestBodyLog         bool
 	LogFile                bool
 	LogMaxTotalMB          int
@@ -227,6 +229,7 @@ var configSetters = map[string]func(*Config, string) error{
 	"MEDIA_TASK_WORKERS":       intSetter("MEDIA_TASK_WORKERS", func(c *Config) *int { return &c.MediaTaskWorkers }),
 	"MEDIA_RETENTION_DAYS":     intSetter("MEDIA_RETENTION_DAYS", func(c *Config) *int { return &c.MediaRetentionDays }),
 	"AUTO_START":               boolSetter("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
+	"HIDE_DOCK_ICON":           boolSetter("HIDE_DOCK_ICON", func(c *Config) *bool { return &c.HideDockIcon }),
 	"REQUEST_BODY_LOG":         boolSetter("REQUEST_BODY_LOG", func(c *Config) *bool { return &c.RequestBodyLog }),
 	"LOG_FILE":                 boolSetter("LOG_FILE", func(c *Config) *bool { return &c.LogFile }),
 	"ADMIN_AUTH_ENABLED":       boolSetter("ADMIN_AUTH_ENABLED", func(c *Config) *bool { return &c.AdminAuthEnabled }),
@@ -570,6 +573,7 @@ func (c Config) envValues() map[string]string {
 		"R2_ACCESS_KEY_ID": c.R2AccessKeyID, "R2_SECRET_ACCESS_KEY": c.R2SecretAccessKey, "R2_PUBLIC_BASE_URL": c.R2PublicBaseURL,
 		"MEDIA_TASK_WORKERS": strconv.Itoa(c.MediaTaskWorkers), "MEDIA_RETENTION_DAYS": strconv.Itoa(c.MediaRetentionDays),
 		"AUTO_START":               strconv.FormatBool(c.AutoStart),
+		"HIDE_DOCK_ICON":           strconv.FormatBool(c.HideDockIcon),
 		"REQUEST_BODY_LOG":         strconv.FormatBool(c.RequestBodyLog),
 		"LOG_FILE":                 strconv.FormatBool(c.LogFile),
 		"LOG_MAX_TOTAL_MB":         strconv.Itoa(c.LogMaxTotalMB),

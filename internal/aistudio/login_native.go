@@ -37,6 +37,7 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		Proxy:          request.Proxy,
 		Timeout:        driver.timeout,
 		View:           request.View,
+		Credentials:    loginCredentials(request.Credentials),
 	})
 	if err != nil {
 		return IsolatedLoginResult{}, err
@@ -52,4 +53,14 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		StorageState: state, Email: result.Email, VerifiedAt: result.VerifiedAt,
 		DriveError: result.DriveError, CloseError: result.CloseError,
 	}, nil
+}
+
+func loginCredentials(credentials *IsolatedLoginCredentials) *camoufoxnative.LoginCredentials {
+	if credentials == nil {
+		return nil
+	}
+	return &camoufoxnative.LoginCredentials{
+		Email: credentials.Email, Password: credentials.Password,
+		RecoveryEmail: credentials.RecoveryEmail, TOTPSecret: credentials.TOTPSecret,
+	}
 }

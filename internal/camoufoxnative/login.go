@@ -2,6 +2,7 @@ package camoufoxnative
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,15 @@ type LoginOptions struct {
 	Timeout        time.Duration
 	Log            io.Writer
 	View           *LiveView
+	Credentials    *LoginCredentials
+}
+
+// LoginCredentials are consumed in memory and are never persisted by the login driver.
+type LoginCredentials struct {
+	Email         string
+	Password      string
+	RecoveryEmail string
+	TOTPSecret    string
 }
 
 // LoginResult 返回隔离浏览器导出的 Playwright storage state
@@ -85,6 +95,13 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 		}
 		err = errors.Join(err, closeErr)
 	}()
+	if options.Credentials != nil {
+		if err := session.autoLogin(loginCtx, *options.Credentials); err != nil {
+			_ = captureLoginErrorScreenshot(loginCtx, session.client, session.contextID)
+			pauseForDebugLoginScreenshot(loginCtx)
+			return LoginResult{}, err
+		}
+	}
 	options.View.setStatus(liveViewWaiting)
 	origins := make(map[string]storageOrigin)
 	pageURL, err := session.waitLogin(loginCtx, origins)
@@ -99,6 +116,9 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return LoginResult{}, errors.New("AI Studio 页面没有登录邮箱")
+	}
+	if options.Credentials != nil && !strings.EqualFold(email, strings.TrimSpace(options.Credentials.Email)) {
+		return LoginResult{}, errors.New("Camoufox 登录邮箱与提交账号不匹配")
 	}
 	driveErr := session.authorizeDrive(loginCtx, email)
 	if err := loginCtx.Err(); err != nil {
@@ -119,6 +139,36 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 		VerifiedAt:       time.Now().UTC(),
 		DriveError:       errorText(driveErr),
 	}, nil
+}
+
+func captureLoginErrorScreenshot(ctx context.Context, client *bidiClient, contextID string) error {
+	path := strings.TrimSpace(os.Getenv("AISTUDIO2API_DEBUG_LOGIN_ERROR_SCREENSHOT"))
+	if path == "" {
+		return nil
+	}
+	shot, err := client.command(ctx, "browsingContext.captureScreenshot", map[string]any{
+		"context": contextID, "format": liveViewFormat,
+	})
+	if err != nil {
+		return err
+	}
+	encoded, _ := shot["data"].(string)
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
+func pauseForDebugLoginScreenshot(ctx context.Context) {
+	delay, err := time.ParseDuration(strings.TrimSpace(os.Getenv("AISTUDIO2API_DEBUG_LOGIN_PAUSE")))
+	if err != nil || delay <= 0 {
+		return
+	}
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	_ = waitContext(ctx, delay)
 }
 
 // errorText 返回错误文本，nil 返回空字符串

@@ -29,4 +29,13 @@ func TestSetupRemoteOrigin(t *testing.T) {
 	if _, err := parseSetupFlags([]string{"--token", "abc"}, config.Config{}); err == nil {
 		t.Fatal("没有 --remote 时接受了 --token")
 	}
+	if _, err := parseSetupFlags([]string{"--credentials-stdin"}, config.Config{}); err == nil {
+		t.Fatal("独立凭据输入没有要求 --login")
+	}
+	if _, err := parseSetupFlags([]string{"--login", "--credentials-stdin", "--export-state", "state.json"}, config.Config{}); err != nil {
+		t.Fatalf("Camoufox 自动登录与本地状态导出参数无效: %v", err)
+	}
+	if _, err := parseSetupFlags([]string{"--login", "--credentials-stdin", "--export-state", "state.json", "--remote", "https://example.com"}, config.Config{}); err == nil {
+		t.Fatal("允许自动登录状态导出与远端直接导入同时使用")
+	}
 }
