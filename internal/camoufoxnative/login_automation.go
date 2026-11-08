@@ -22,6 +22,9 @@ const loginPageSnapshotExpression = `JSON.stringify({
 
 const loginChoiceSelector = `button, [role="button"], [role="link"], [role="option"], [role="radio"], [role="menuitem"], a, li, [tabindex], [data-challengeid], [data-challengetype]`
 
+// Only explicit deferral controls are safe to choose on optional login setup pages.
+const optionalLoginSkipPattern = `^(not now|skip|skip for now|maybe later|do this later|do it later|no thanks|以后再说|稍后再说|以后再提醒|稍后提醒我|暂不|暂不设置|暂时跳过|跳过|不用了|稍后)$`
+
 const loginQueryHelpers = `
   const deepQuery = (selector) => {
     const matches = [];
@@ -41,9 +44,10 @@ const loginChoiceTargetFunction = `(selector, pattern) => {` + loginQueryHelpers
   const expression = new RegExp(pattern, 'i');
   const actionable = 'button, [role="button"], [role="link"], [role="option"], [role="radio"], [role="menuitem"], a, [tabindex], [data-challengeid], [data-challengetype]';
   const parentAcrossShadow = element => element.parentElement || element.getRootNode()?.host || null;
-  const textOf = element => [element.innerText, element.textContent, element.getAttribute('aria-label'), element.getAttribute('data-challengetype')].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
-  const matched = deepQuery(selector).filter(element => visible(element) && expression.test(textOf(element)));
-  matched.sort((left, right) => textOf(left).length - textOf(right).length);
+  const labelsOf = element => [element.innerText, element.textContent, element.getAttribute('aria-label')].filter(Boolean).map(value => value.replace(/\s+/g, ' ').trim());
+  const matched = deepQuery(selector).filter(element => visible(element) && !element.matches(':disabled, [aria-disabled="true"]') && labelsOf(element).some(label => expression.test(label)));
+  const labelLength = element => Math.min(...labelsOf(element).filter(label => expression.test(label)).map(label => label.length));
+  matched.sort((left, right) => labelLength(left) - labelLength(right));
   for (const element of matched) {
     let target = element;
     for (let parent = element; parent; parent = parentAcrossShadow(parent)) {
@@ -52,7 +56,7 @@ const loginChoiceTargetFunction = `(selector, pattern) => {` + loginQueryHelpers
         break;
       }
     }
-    if (!visible(target)) continue;
+    if (!visible(target) || target.matches(':disabled, [aria-disabled="true"]') || target.closest('[aria-disabled="true"]')) continue;
     target.scrollIntoView({block: 'center', inline: 'center'});
     const box = target.getBoundingClientRect();
     if (box.width > 0 && box.height > 0) return JSON.stringify({x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2)});
@@ -99,7 +103,7 @@ func (session *loginSession) autoLogin(ctx context.Context, credentials LoginCre
 			return nil
 		}
 		parsed, err := url.Parse(page.URL)
-		if err != nil || (parsed.Hostname() != "accounts.google.com" && parsed.Hostname() != "aistudio.google.com") {
+		if err != nil || optionalLoginSkipForURL(page.URL) == "" {
 			continue
 		}
 		body := strings.ToLower(page.Body)
@@ -114,6 +118,17 @@ func (session *loginSession) autoLogin(ctx context.Context, credentials LoginCre
 		case containsAny(body, "we couldn't verify it's you", "we couldn’t verify it’s you", "无法验证您的身份") ||
 			containsAny(strings.ToLower(page.URL), "signin/rejected"):
 			return errors.New("Google 要求额外安全验证，已停止自动登录")
+		}
+
+		if clicked, err := session.clickLoginText(ctx, optionalLoginSkipForURL(page.URL)); err != nil {
+			return err
+		} else if clicked {
+			continue
+		}
+		if parsed.Hostname() == "myaccount.google.com" {
+			// Google sends optional selfie, passkey and recovery setup here after 2FA.
+			// Keep waiting if the page has no explicit deferral control yet.
+			continue
 		}
 
 		if parsed.Hostname() == "aistudio.google.com" {
@@ -241,6 +256,19 @@ func (session *loginSession) autoLogin(ctx context.Context, credentials LoginCre
 		if err := waitContext(ctx, 350*time.Millisecond); err != nil {
 			return err
 		}
+	}
+}
+
+func optionalLoginSkipForURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return ""
+	}
+	switch parsed.Hostname() {
+	case "accounts.google.com", "myaccount.google.com", "aistudio.google.com":
+		return optionalLoginSkipPattern
+	default:
+		return ""
 	}
 }
 
