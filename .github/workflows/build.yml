@@ -145,6 +145,7 @@ jobs:
           jq --arg v "$number" '.fixed.file_version = $v | .info["0000"].ProductVersion = $v' build/windows/info.json > bin/info.json
           wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info bin/info.json -out cmd/aistudio2api/rsrc_windows_amd64.syso
           CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -H windowsgui -extldflags '-Wl,--gc-sections -Wl,--icf=safe' $link" -o bin/aistudio2api.exe ./cmd/aistudio2api
+          CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -tags production -ldflags="-s -w -extldflags '-Wl,--gc-sections -Wl,--icf=safe' $link" -o bin/aistudio2api-camoufox.exe ./cmd/aistudio2api
       - name: Package
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
@@ -153,6 +154,7 @@ jobs:
           name="aistudio2api-${safe_ref_name}-windows-amd64"
           mkdir -p "dist/$name"
           mv bin/aistudio2api.exe "dist/$name/"
+          mv bin/aistudio2api-camoufox.exe "dist/$name/"
           (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=15 "$name.zip" "$name" > /dev/null)
       - uses: actions/cache/save@v5
         with:
