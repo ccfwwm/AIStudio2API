@@ -139,6 +139,10 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.browserEverydayHint': 'For everyday browsers such as Edge and Brave, use {paste}',
   'accounts.deviceBound':
     'These cookies include __Secure-1PSIDRTS, so the session is bound to the original device and the imported copy expires within about 2 hours. For long-term use, add the account with "Sign in with browser".',
+  'accounts.deviceBoundRenewalActive':
+    'Renewed from the original computer within the last 45 minutes',
+  'accounts.deviceBoundRenewalStale':
+    'No renewal from the original computer in 45 minutes. Check its helper and this account’s Chrome profile; the server copy may expire in about 2 hours.',
   'accounts.browserScanning': 'Looking for browsers…',
   'accounts.browserEmpty': 'No open antidetect browser windows found',
   'accounts.browserSignedOut': 'Not signed in to AI Studio',

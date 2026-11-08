@@ -144,6 +144,10 @@ export const messages: Record<TranslationKey, string> = {
     'Pour les navigateurs du quotidien comme Edge et Brave, utilisez {paste}',
   'accounts.deviceBound':
     'Ces cookies contiennent __Secure-1PSIDRTS : la session est liée à l’appareil d’origine et la copie importée expire en 2 heures environ. Pour un usage durable, ajoutez le compte avec « Se connecter avec le navigateur ».',
+  'accounts.deviceBoundRenewalActive':
+    'Renouvelé depuis l’ordinateur d’origine au cours des 45 dernières minutes',
+  'accounts.deviceBoundRenewalStale':
+    'Aucun renouvellement depuis l’ordinateur d’origine depuis 45 minutes. Vérifiez son assistant et le profil Chrome de ce compte ; la copie serveur peut expirer dans environ 2 heures.',
   'accounts.browserScanning': 'Recherche des navigateurs…',
   'accounts.browserEmpty': 'Aucune fenêtre de navigateur antidétection ouverte',
   'accounts.browserSignedOut': 'Non connecté à AI Studio',

@@ -140,6 +140,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.browserEverydayHint': 'Edge, Brave 등 평소 쓰는 브라우저는 {paste}로 가져오세요',
   'accounts.deviceBound':
     "쿠키에 __Secure-1PSIDRTS가 있어 세션이 원래 기기에 묶여 있으며, 가져온 사본은 약 2시간 안에 만료됩니다. 오래 사용하려면 '브라우저로 로그인'으로 추가하세요.",
+  'accounts.deviceBoundRenewalActive': '최근 45분 이내에 원래 컴퓨터에서 갱신됨',
+  'accounts.deviceBoundRenewalStale':
+    '45분 동안 원래 컴퓨터에서 갱신되지 않았습니다. 도우미와 이 계정의 Chrome 프로필을 확인하세요. 서버 사본은 약 2시간 안에 만료될 수 있습니다.',
   'accounts.browserScanning': '브라우저를 찾는 중…',
   'accounts.browserEmpty': '열려 있는 안티디텍트 브라우저 창이 없습니다',
   'accounts.browserSignedOut': 'AI Studio에 로그인되지 않음',

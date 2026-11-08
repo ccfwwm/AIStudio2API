@@ -134,6 +134,9 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.browserEverydayHint': 'Edge、Brave 等日常使用的瀏覽器請用{paste}匯入',
   'accounts.deviceBound':
     'Cookie 帶有 __Secure-1PSIDRTS，工作階段綁定原裝置，匯入的副本約 2 小時內失效；長期使用請以「使用瀏覽器登入」新增',
+  'accounts.deviceBoundRenewalActive': '原電腦最近 45 分鐘內已續簽',
+  'accounts.deviceBoundRenewalStale':
+    '原電腦最近 45 分鐘未續簽；請檢查助手和該帳號 Chrome，伺服器副本可能在約 2 小時內失效',
   'accounts.browserScanning': '正在尋找瀏覽器…',
   'accounts.browserEmpty': '沒有找到開啟中的指紋瀏覽器視窗',
   'accounts.browserSignedOut': '未登入 AI Studio',

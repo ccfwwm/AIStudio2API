@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, useTemplateRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from 'vue'
 import {
   DropdownMenuContent,
   DropdownMenuItem,
@@ -56,6 +56,10 @@ const emit = defineEmits<{
 
 const { t, locale, errorText, logText } = useI18n()
 const defaultAccountLocale = navigator.language
+const pairingRenewalNow = ref(Date.now())
+const PAIRING_RENEWAL_FRESH_MS = 45 * 60 * 1000
+const PAIRING_RENEWAL_CLOCK_SKEW_MS = 5 * 60 * 1000
+let pairingRenewalClock: number | undefined
 const showEditor = ref(false)
 const showBrowserLogin = ref(false)
 const showChromeImport = ref(false)
@@ -152,6 +156,12 @@ onMounted(() =>
     () => (accountEnvironment.timezone ||= Intl.DateTimeFormat().resolvedOptions().timeZone),
   ),
 )
+onMounted(() => {
+  pairingRenewalClock = window.setInterval(() => (pairingRenewalNow.value = Date.now()), 60_000)
+})
+onBeforeUnmount(() => {
+  if (pairingRenewalClock !== undefined) window.clearInterval(pairingRenewalClock)
+})
 const draft = reactive<AccountDraft>({
   label: '',
   enabled: true,
@@ -244,6 +254,14 @@ function accountSummary(account: Account): string {
         ]
       : []),
   ].join(' · ')
+}
+
+function hasRecentPairingRenewal(account: Account): boolean {
+  if (!account.enabled || !['ready', 'busy', 'cooldown'].includes(account.state)) return false
+  const renewedAt = Date.parse(account.pairing_renewed_at ?? '')
+  if (!Number.isFinite(renewedAt)) return false
+  const age = pairingRenewalNow.value - renewedAt
+  return age >= -PAIRING_RENEWAL_CLOCK_SKEW_MS && age <= PAIRING_RENEWAL_FRESH_MS
 }
 
 // actionError 将账户写操作错误发送到全局通知
@@ -1138,8 +1156,14 @@ async function refreshAllAccounts(): Promise<void> {
                   class="block truncate text-xs text-gray-500"
                   >{{ accountSummary(account) }}</span
                 >
-                <span v-if="account.device_bound" class="block text-xs text-amber-500">
-                  {{ t('accounts.deviceBound') }}
+                <span
+                  v-if="account.device_bound && hasRecentPairingRenewal(account)"
+                  class="block text-xs text-green-400"
+                >
+                  {{ t('accounts.deviceBoundRenewalActive') }}
+                </span>
+                <span v-else-if="account.device_bound" class="block text-xs text-amber-500">
+                  {{ t('accounts.deviceBoundRenewalStale') }}
                 </span>
               </div>
             </div>
@@ -1201,7 +1225,10 @@ async function refreshAllAccounts(): Promise<void> {
               class="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 lg:flex-nowrap"
             >
               <button
-                v-if="account.state === 'auth_required' || account.device_bound"
+                v-if="
+                  account.state === 'auth_required' ||
+                  (account.device_bound && !hasRecentPairingRenewal(account))
+                "
                 class="rounded bg-green-600 px-3 py-1 text-xs text-white transition hover:bg-green-500 disabled:opacity-50"
                 type="button"
                 :disabled="
