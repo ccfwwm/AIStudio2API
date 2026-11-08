@@ -42,24 +42,27 @@ func (values *setupStrings) Set(value string) error {
 }
 
 type setupOptions struct {
-	storageState string
-	cookies      string
-	cdp          string
-	login        bool
-	chromeRoot   string
-	profiles     setupStrings
-	emails       setupStrings
-	proxy        string
-	egress       string
-	locale       string
-	localeSet    bool
-	timezone     string
-	timezoneSet  bool
-	authUser     int
-	authUserSet  bool
-	remote       string
-	token        string
-	renew        bool
+	storageState     string
+	exportState      string
+	cookies          string
+	cdp              string
+	login            bool
+	credentialsStdin bool
+	credentials      *aistudio.IsolatedLoginCredentials
+	chromeRoot       string
+	profiles         setupStrings
+	emails           setupStrings
+	proxy            string
+	egress           string
+	locale           string
+	localeSet        bool
+	timezone         string
+	timezoneSet      bool
+	authUser         int
+	authUserSet      bool
+	remote           string
+	token            string
+	renew            bool
 }
 
 // accountTarget 保存 setup 得到的账户并返回账户名称
@@ -84,6 +87,23 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 		return renewRemote(ctx, client, renewals, i18n.Stdout)
 	}
 	input := bufio.NewReader(os.Stdin)
+	if options.credentialsStdin {
+		var credentials aistudio.IsolatedLoginCredentials
+		if err := json.NewDecoder(input).Decode(&credentials); err != nil {
+			return fmt.Errorf("读取自动登录凭据: JSON 格式无效")
+		}
+		if strings.TrimSpace(credentials.Email) == "" || strings.TrimSpace(credentials.Password) == "" {
+			return fmt.Errorf("自动登录需要邮箱和密码")
+		}
+		if err := config.ValidateProxy(credentials.Proxy); err != nil {
+			return fmt.Errorf("账号代理无效: %w", err)
+		}
+		if strings.TrimSpace(credentials.Proxy) != "" {
+			options.proxy = strings.TrimSpace(credentials.Proxy)
+			options.egress = options.proxy
+		}
+		options.credentials = &credentials
+	}
 	var target accountTarget
 	var remote *remoteTarget
 	if options.remote != "" {
@@ -95,7 +115,7 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 		}
 		remote = &remoteTarget{client: client, origin: options.remote, token: token, proxy: options.egress}
 		target = remote
-	} else {
+	} else if options.exportState == "" {
 		if err := validateSetupRoot(cfg.AuthStates); err != nil {
 			return err
 		}
@@ -332,12 +352,50 @@ func importIsolatedLogin(
 	result, err := driver.Login(ctx, aistudio.IsolatedLoginRequest{
 		Directory: loginDirectory, Proxy: options.egress,
 		Locale: options.locale, Timezone: options.timezone,
+		Credentials: options.credentials,
 	})
 	if err != nil {
 		return err
 	}
 	if _, err := aistudio.NewSigner().Authorization(result.StorageState); err != nil {
 		return fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
+	}
+	if options.exportState != "" {
+		fingerprint, err := os.ReadFile(filepath.Join(loginDirectory, "camoufox-fingerprint.json"))
+		if err != nil {
+			return fmt.Errorf("读取 Camoufox 登录指纹: %w", err)
+		}
+		payload, err := json.Marshal(struct {
+			Label        string                `json:"label"`
+			Locale       string                `json:"locale"`
+			Timezone     string                `json:"timezone"`
+			AuthUser     int                   `json:"auth_user"`
+			StorageState aistudio.StorageState `json:"storage_state"`
+			Fingerprint  json.RawMessage       `json:"fingerprint"`
+		}{result.Email, options.locale, options.timezone, options.authUser, result.StorageState, fingerprint})
+		if err != nil {
+			return fmt.Errorf("编码隔离登录状态: %w", err)
+		}
+		file, err := os.OpenFile(options.exportState, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return fmt.Errorf("创建隔离登录状态文件: %w", err)
+		}
+		if _, err := file.Write(payload); err != nil {
+			_ = file.Close()
+			_ = os.Remove(options.exportState)
+			return fmt.Errorf("写入隔离登录状态文件: %w", err)
+		}
+		if err := file.Sync(); err != nil {
+			_ = file.Close()
+			_ = os.Remove(options.exportState)
+			return fmt.Errorf("保存隔离登录状态文件: %w", err)
+		}
+		if err := file.Close(); err != nil {
+			_ = os.Remove(options.exportState)
+			return fmt.Errorf("关闭隔离登录状态文件: %w", err)
+		}
+		fmt.Fprintln(i18n.Stdout, "Camoufox 登录状态已导出")
+		return nil
 	}
 	saved, err := target.Save(ctx, setupAccountConfig(result.Email, options), result.StorageState, loginDirectory)
 	if err != nil {
@@ -463,10 +521,12 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 	flags.Var(&profiles, "profile", "要导入的 Chrome Profile，可重复")
 	flags.Var(&emails, "email", "要导入的 Google 邮箱，可重复；Cookie 导入时指定账户邮箱，省略时按 Cookie 识别")
 	storageState := flags.String("storage-state", "", "Playwright storage state 文件")
+	exportState := flags.String("export-state", "", "导出 Camoufox 登录状态到本机受限临时文件")
 	cookieHeader := flags.String("cookie", "", "一行 Cookie 请求头")
 	cookieFile := flags.String("cookie-file", "", "浏览器导出的 Cookie JSON 或 Netscape cookies.txt 文件")
 	cdp := flags.String("cdp", "", "指纹浏览器或 Chromium 的远程调试地址，读取其中的 Cookie")
 	login := flags.Bool("login", false, "使用隔离 Camoufox 登录")
+	credentialsStdin := flags.Bool("credentials-stdin", false, "从标准输入读取一次性 JSON 登录凭据")
 	chromeRoot := flags.String("chrome-root", "", "Chrome User Data 目录")
 	proxy := flags.String("proxy", "", "账户固定 HTTP、HTTPS 或 SOCKS5 代理")
 	locale := flags.String("locale", aistudio.DefaultAccountLocale(), "账户语言")
@@ -487,7 +547,8 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 		return setupOptions{}, fmt.Errorf("--authuser 必须在 0..9 之间")
 	}
 	options := setupOptions{
-		storageState: strings.TrimSpace(*storageState), login: *login,
+		storageState: strings.TrimSpace(*storageState), exportState: strings.TrimSpace(*exportState),
+		login: *login, credentialsStdin: *credentialsStdin,
 		chromeRoot: strings.TrimSpace(*chromeRoot), profiles: profiles, emails: emails,
 		proxy:  strings.TrimSpace(*proxy),
 		locale: strings.TrimSpace(*locale), timezone: strings.TrimSpace(*timezone),
@@ -552,6 +613,13 @@ func parseSetupFlags(args []string, cfg config.Config) (setupOptions, error) {
 	}
 	if options.login && chromeSelection {
 		return setupOptions{}, fmt.Errorf("--login 不能与 Chrome 导入参数同时使用")
+	}
+	if options.credentialsStdin && !options.login {
+		return setupOptions{}, fmt.Errorf("--credentials-stdin 需要与 --login 同时使用")
+	}
+	if options.exportState != "" && (!options.login || !options.credentialsStdin || options.remote != "" ||
+		options.storageState != "" || options.cookies != "" || options.cdp != "" || chromeSelection) {
+		return setupOptions{}, fmt.Errorf("--export-state 需要 --login --credentials-stdin，且不能与远程导入或其他导入参数同时使用")
 	}
 	if options.renew && (options.remote == "" || options.token != "" || options.storageState != "" || options.cookies != "" || options.cdp != "" || options.login || chromeSelection) {
 		return setupOptions{}, fmt.Errorf("--renew 只与 --remote 一起使用，不带 --token 与导入参数")

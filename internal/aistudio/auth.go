@@ -130,11 +130,21 @@ func (s StorageState) AuthExtension() (AuthExtension, bool, error) {
 
 // IsolatedLoginRequest 描述独立浏览器登录所需的稳定环境，View 不为空时登录画面显示在管理页登录窗口
 type IsolatedLoginRequest struct {
-	Directory string
-	Proxy     string
-	Locale    string
-	Timezone  string
-	View      *camoufoxnative.LiveView
+	Directory   string
+	Proxy       string
+	Locale      string
+	Timezone    string
+	View        *camoufoxnative.LiveView
+	Credentials *IsolatedLoginCredentials
+}
+
+// IsolatedLoginCredentials are transient credentials used only by local setup automation.
+type IsolatedLoginCredentials struct {
+	Email         string `json:"email"`
+	Password      string `json:"password"`
+	RecoveryEmail string `json:"recovery_email,omitempty"`
+	TOTPSecret    string `json:"totp_secret,omitempty"`
+	Proxy         string `json:"proxy,omitempty"`
 }
 
 // IsolatedLoginResult 返回独立浏览器导出的认证状态

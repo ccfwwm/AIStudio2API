@@ -66,7 +66,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then link="-X github.com/Mag1cFall/AIStudio2API/internal/app.version=$GITHUB_REF_NAME"; fi
           GOOS=linux go build -mod=readonly -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' $link" -o bin/aistudio2api ./cmd/aistudio2api
       - name: Package
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           name="aistudio2api-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
@@ -80,7 +80,7 @@ jobs:
             ~/.cache/go-build
           key: go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
           name: packages-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -128,7 +128,7 @@ jobs:
           wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info bin/info.json -out cmd/aistudio2api/rsrc_windows_amd64.syso
           CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -H windowsgui -extldflags '-Wl,--gc-sections -Wl,--icf=safe' $link" -o bin/aistudio2api.exe ./cmd/aistudio2api
       - name: Package
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           name="aistudio2api-${GITHUB_REF_NAME}-windows-amd64"
@@ -142,7 +142,7 @@ jobs:
             ~/.cache/go-build
           key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
           name: packages-windows-amd64
           path: dist/*.zip
