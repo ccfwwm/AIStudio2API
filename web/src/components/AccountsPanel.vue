@@ -1138,6 +1138,9 @@ async function refreshAllAccounts(): Promise<void> {
                   class="block truncate text-xs text-gray-500"
                   >{{ accountSummary(account) }}</span
                 >
+                <span v-if="account.device_bound" class="block text-xs text-amber-500">
+                  {{ t('accounts.deviceBound') }}
+                </span>
               </div>
             </div>
             <span class="shrink-0 text-xs text-gray-500 md:w-20"

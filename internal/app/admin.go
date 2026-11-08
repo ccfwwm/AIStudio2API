@@ -23,17 +23,18 @@ import (
 
 // runtimeAdmin 投影运行时权威状态
 type runtimeAdmin struct {
-	lifecycle   context.Context
-	pool        *aistudio.AccountPool
-	store       *aistudio.AccountStore
-	service     *trackedService
-	requests    *requestRegistry
-	login       aistudio.IsolatedLoginDriver
-	workers     *accountWorkerManager
-	configPath  string
-	config      config.Config
-	proxies     *aistudio.ProxyPool
-	globalProxy string
+	verifySession func(context.Context, *aistudio.StorageState, string, int) (chromeauth.Verification, error)
+	lifecycle     context.Context
+	pool          *aistudio.AccountPool
+	store         *aistudio.AccountStore
+	service       *trackedService
+	requests      *requestRegistry
+	login         aistudio.IsolatedLoginDriver
+	workers       *accountWorkerManager
+	configPath    string
+	config        config.Config
+	proxies       *aistudio.ProxyPool
+	globalProxy   string
 }
 
 type adminOperationError struct {
@@ -273,7 +274,7 @@ func (admin *runtimeAdmin) DiscoverCookieAccounts(ctx context.Context, input api
 
 // deviceBoundSession 表示 Cookie 带 __Secure-1PSIDRTS，会话绑定签发它的设备
 func deviceBoundSession(state aistudio.StorageState) bool {
-	return slices.ContainsFunc(state.Cookies, func(cookie aistudio.StateCookie) bool { return cookie.Name == "__Secure-1PSIDRTS" })
+	return state.DeviceBoundSession()
 }
 
 // cookieAccountEntries 以 template 为模板为每个会话账户生成一项并标记已导入的账户，没有账户时只返回 template
@@ -830,6 +831,7 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		ID: status.ID, Label: status.Label, Enabled: status.Enabled, State: string(status.State),
 		Proxy: status.Proxy, Egress: status.Egress, Locale: status.Locale, Timezone: status.Timezone,
 		Models: status.Models, BenefitTier: status.BenefitTier, Message: status.Message,
+		DeviceBound:      status.DeviceBound,
 		PairingRenewedAt: pairingRenewedAt(status.Directory),
 	}
 }

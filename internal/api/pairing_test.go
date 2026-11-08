@@ -16,6 +16,28 @@ type pairingAdmin struct {
 	imported []AccountStateInput
 }
 
+func (admin *pairingAdmin) UpdateAccountSession(_ context.Context, id string, input AccountStateInput) (AdminAccount, error) {
+	admin.imported = append(admin.imported, input)
+	return AdminAccount{ID: id, Label: id, DeviceBound: true}, nil
+}
+
+func TestAccountSessionUpdateRequiresAdminAuthentication(t *testing.T) {
+	admin := &pairingAdmin{}
+	handler := NewHandler(nil, Config{Admin: admin, AdminAuthEnabled: true, AdminUsername: "admin", AdminPassword: "fixture"})
+	path := "/api/accounts/fixture@example.invalid/session"
+	body := `{"auth_user":0,"storage_state":{"cookies":[],"origins":[]}}`
+	if got := authExchange(handler, "PUT", path, body); got.Code != http.StatusUnauthorized || len(admin.imported) != 0 {
+		t.Fatal("session replacement accepted an unauthenticated request")
+	}
+	login := authExchange(handler, "POST", "/api/auth/login", `{"username":"admin","password":"fixture"}`)
+	if got := authExchange(handler, "PUT", path, body, login.Result().Cookies()...); got.Code != http.StatusOK || len(admin.imported) != 1 {
+		t.Fatalf("authenticated session update returned %d", got.Code)
+	}
+	if got := authExchange(handler, "PUT", path, "{", login.Result().Cookies()...); got.Code != http.StatusBadRequest || len(admin.imported) != 1 {
+		t.Fatal("invalid input reached session replacement")
+	}
+}
+
 // ImportAccountState 保存上传内容并返回同名账户
 func (admin *pairingAdmin) ImportAccountState(_ context.Context, input AccountStateInput) (AdminAccount, error) {
 	admin.imported = append(admin.imported, input)
