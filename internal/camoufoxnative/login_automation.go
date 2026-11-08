@@ -159,6 +159,7 @@ func (session *loginSession) autoLogin(ctx context.Context, credentials LoginCre
 		}
 
 		if strings.Contains(strings.ToLower(page.URL), "/challenge/selection") {
+			_ = captureLoginErrorScreenshot(ctx, session.client, session.contextID)
 			pattern := preferredVerificationOption(body, strings.TrimSpace(credentials.TOTPSecret) != "")
 			if pattern == "" {
 				return errors.New("Google 显示了当前账号未提供的验证方式，已停止登录")

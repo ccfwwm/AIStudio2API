@@ -98,6 +98,7 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 	if options.Credentials != nil {
 		if err := session.autoLogin(loginCtx, *options.Credentials); err != nil {
 			_ = captureLoginErrorScreenshot(loginCtx, session.client, session.contextID)
+			pauseForDebugLoginScreenshot(loginCtx)
 			return LoginResult{}, err
 		}
 	}
@@ -157,6 +158,17 @@ func captureLoginErrorScreenshot(ctx context.Context, client *bidiClient, contex
 		return err
 	}
 	return os.WriteFile(path, data, 0o600)
+}
+
+func pauseForDebugLoginScreenshot(ctx context.Context) {
+	delay, err := time.ParseDuration(strings.TrimSpace(os.Getenv("AISTUDIO2API_DEBUG_LOGIN_PAUSE")))
+	if err != nil || delay <= 0 {
+		return
+	}
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	_ = waitContext(ctx, delay)
 }
 
 // errorText 返回错误文本，nil 返回空字符串
