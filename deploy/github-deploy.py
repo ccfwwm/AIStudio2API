@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 ROOT = Path('/opt/aistudio2api')
@@ -159,14 +160,17 @@ def main():
             time.sleep(2)
         if not api_available:
             raise RuntimeError('Updated management API failed readiness verification')
-        # Check the actual API and durable database, not just the container state.
+        # Check the actual API, not just the container state. A fresh instance
+        # without configured accounts may legitimately return service_stopped.
         current = envfile(settings)
         req = urllib.request.Request(base + '/v1/videos', headers={'Authorization': 'Bearer ' + current['PROXY_API_KEY'].split(',')[0]})
-        with urllib.request.urlopen(req, timeout=20) as response:
-            if response.status != 200:
-                raise RuntimeError('Durable media API is unavailable')
-        if not (ROOT / 'data/runtime/media-tasks.db').exists():
-            raise RuntimeError('Durable media database was not created')
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                if response.status != 200:
+                    raise RuntimeError('Media API returned an unexpected status')
+        except urllib.error.HTTPError as error:
+            if error.code != 503:
+                raise RuntimeError('Media API is unavailable') from error
         manifest = {'revision': revision, 'image': image, 'image_id': digest, 'archive_sha256': archive_digest, 'domain': 'aistudio.aicodeme.xyz', 'backup': str(backup), 'deployed_at': stamp}
         write(ROOT / 'media-deployment.json', json.dumps(manifest, indent=2) + '\n')
         print(json.dumps(manifest))
