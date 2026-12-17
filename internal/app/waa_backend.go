@@ -2,85 +2,155 @@ package app
 
 import (
 	"context"
-	"fmt"
-	"strings"
+	"os"
 	"sync"
-	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-// prepareWAABackend 按 WAA 后端准备运行依赖与账户登录驱动
-func prepareWAABackend(ctx context.Context, cfg config.Config, requests *requestRegistry, accounts int, proxy string) (string, aistudio.IsolatedLoginDriver, error) {
-	removeStaleCamoufoxProfiles(requests)
-	if cfg.WAABackend == config.WAABackendSpiderMonkey {
-		requests.log("service", "INFO", fmt.Sprintf("运行时装配 | 2/3 | WAA 后端=spidermonkey | 账户=%d", accounts))
-		return "", &lazyLoginDriver{timeout: cfg.RequestTimeout, proxy: proxy}, nil
+// camoufoxHasDisplay 判断当前环境能否显示可见的 Camoufox 浏览器窗口，供测试替换
+// 默认实现除平台显示检测外，在 /.dockerenv 或 /run/.containerenv 存在时视为无可见窗口
+var camoufoxHasDisplay = defaultCamoufoxHasDisplay
+
+func defaultCamoufoxHasDisplay() bool {
+	if !camoufoxnative.HasDisplay() {
+		return false
 	}
-	requests.log("service", "INFO", fmt.Sprintf("运行时装配 | 2/3 | 校验 Camoufox | 账户=%d", accounts))
-	camoufoxPath, err := camoufoxnative.FindExecutable(ctx, proxy)
-	if err != nil {
-		return "", nil, err
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return false
+		}
 	}
-	login, err := aistudio.NewNativeLoginDriver(camoufoxPath, cfg.RequestTimeout)
-	if err != nil {
-		return "", nil, err
-	}
-	return camoufoxPath, login, nil
+	return true
 }
 
-// removeStaleCamoufoxProfiles 清理上次进程遗留的 Camoufox profile
+// effectiveCamoufoxOptions 返回 Camoufox 后端实际生效的有头模式、共享浏览器开关与是否因无图形界面回退无头
+func effectiveCamoufoxOptions(cfg config.Config, hasDisplay bool) (headed bool, sharedBrowser bool, noDisplayFallback bool) {
+	if cfg.WAABackend != config.WAABackendCamoufox {
+		return false, false, false
+	}
+	sharedBrowser = cfg.CamoufoxBrowserMode == config.CamoufoxBrowserModeShared
+	if cfg.CamoufoxHeaded {
+		if hasDisplay {
+			return true, sharedBrowser, false
+		}
+		return false, sharedBrowser, true
+	}
+	return false, sharedBrowser, false
+}
+
+// camoufoxHostCleanupOnce 保证每进程仅在启动时后台清理一次宿主机遗留 Camoufox 快捷方式、跳转列表与通知标识
+var camoufoxHostCleanupOnce sync.Once
+
+// camoufoxWorkerPath 是 Camoufox 后端 Worker 选项中的可执行文件路径，Worker 启动时换成已就绪的 Camoufox
+const camoufoxWorkerPath = "camoufox"
+
+// prepareWAABackend 按 WAA 后端返回 Worker 路径与登录驱动
+// SpiderMonkey 返回空路径并后台清理账户 Camoufox 缓存；Camoufox 后台下载并返回占位路径；登录始终用 Camoufox
+func prepareWAABackend(cfg config.Config, requests *requestRegistry, accounts []*aistudio.Account, proxy func() string) (string, aistudio.IsolatedLoginDriver) {
+	go removeStaleCamoufoxProfiles(requests)
+	removeStaleCamoufoxHostArtifactsAsync(requests)
+	login := camoufoxLoginDriver{proxy: proxy}
+	if cfg.WAABackend == config.WAABackendSpiderMonkey {
+		requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 SpiderMonkey WAA 后端", "accounts", len(accounts))
+		if len(accounts) > 0 {
+			targets := make([]struct{ id, storage string }, len(accounts))
+			for i, account := range accounts {
+				targets[i] = struct{ id, storage string }{id: account.ID, storage: account.StoragePath}
+			}
+			go func() {
+				for _, target := range targets {
+					if err := camoufoxnative.RemoveAccountCache(target.storage); err != nil {
+						requests.log(target.id, "WARN", "Camoufox 缓存清理失败", "error", err)
+					}
+				}
+			}()
+		}
+		return "", login
+	}
+	requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", Step: 2, Steps: 3}, "使用 Camoufox WAA 后端", "accounts", len(accounts))
+	if _, _, noDisplayFallback := effectiveCamoufoxOptions(cfg, camoufoxHasDisplay()); noDisplayFallback {
+		requests.log("service", "WARN", "当前环境没有图形界面，Camoufox 有头模式不可用，改按无头模式运行")
+	}
+	camoufoxnative.PrepareInBackground(proxy())
+	return camoufoxWorkerPath, login
+}
+
 func removeStaleCamoufoxProfiles(requests *requestRegistry) {
 	if removed, err := camoufoxnative.RemoveStaleProfiles(); err != nil {
-		requests.log("service", "WARN", fmt.Sprintf(
-			"遗留 Camoufox profile 清理失败 | 已删除=%d | 错误=%s", removed, strings.TrimSpace(err.Error()),
-		))
+		requests.log("service", "WARN", "遗留 Camoufox profile 清理失败", "removed", removed, "error", err)
 	} else if removed > 0 {
-		requests.log("service", "INFO", fmt.Sprintf("遗留 Camoufox profile 已清理 | 数量=%d", removed))
+		requests.log("service", "INFO", "遗留 Camoufox profile 已清理", "removed", removed)
 	}
 }
 
-// newWAAWorker 启动账户的 Camoufox 或 SpiderMonkey Worker
+func removeStaleCamoufoxHostArtifactsAsync(requests *requestRegistry) {
+	camoufoxHostCleanupOnce.Do(func() {
+		go func() {
+			result, err := camoufoxnative.RemoveStaleHostArtifacts()
+			if err != nil {
+				requests.log("service", "WARN", "遗留 Camoufox 系统快捷方式清理失败", "shortcuts", result.Shortcuts, "jumplists", result.JumpLists, "toasts", result.ToastAppIDs, "error", err)
+				return
+			}
+			if result.Total() > 0 {
+				requests.log("service", "INFO", "遗留 Camoufox 系统快捷方式已清理", "shortcuts", result.Shortcuts, "jumplists", result.JumpLists, "toasts", result.ToastAppIDs)
+			}
+		}()
+	})
+}
+
+// newWAAWorker 按 ExecutablePath 启动账户 Worker：空路径走 SpiderMonkey，非空经 ReadyPath 取 Camoufox
+// Camoufox 尚未就绪时返回准备进度或失败原因
 func newWAAWorker(ctx context.Context, accountID string, options camoufoxnative.Options) (*aistudio.NativeWorker, error) {
 	if options.ExecutablePath == "" {
 		return aistudio.NewSpiderMonkeyWorker(ctx, accountID, options)
 	}
+	path, err := camoufoxnative.ReadyPath()
+	if err != nil {
+		return nil, err
+	}
+	options.ExecutablePath = path
 	return aistudio.NewNativeWorker(ctx, accountID, options)
 }
 
-// lazyLoginDriver 在第一次登录或校验账户时定位 Camoufox 并创建登录驱动
-type lazyLoginDriver struct {
-	timeout time.Duration
-	proxy   string
-	mu      sync.Mutex
-	driver  *aistudio.NativeLoginDriver
+// camoufoxLoginDriver 在登录时准备 Camoufox，同一进程内的登录与生成服务共用一次进行中的下载
+type camoufoxLoginDriver struct {
+	proxy func() string
 }
 
-func (lazy *lazyLoginDriver) resolve(ctx context.Context) (*aistudio.NativeLoginDriver, error) {
-	lazy.mu.Lock()
-	defer lazy.mu.Unlock()
-	if lazy.driver != nil {
-		return lazy.driver, nil
+// Login 等 Camoufox 就绪后执行隔离登录
+func (driver camoufoxLoginDriver) Login(ctx context.Context, request aistudio.IsolatedLoginRequest) (aistudio.IsolatedLoginResult, error) {
+	proxy := ""
+	if driver.proxy != nil {
+		proxy = driver.proxy()
 	}
-	camoufoxPath, err := camoufoxnative.FindExecutable(ctx, lazy.proxy)
-	if err != nil {
-		return nil, err
-	}
-	driver, err := aistudio.NewNativeLoginDriver(camoufoxPath, lazy.timeout)
-	if err != nil {
-		return nil, err
-	}
-	lazy.driver = driver
-	return driver, nil
-}
-
-// Login 使用按需准备的 Camoufox 执行隔离登录
-func (lazy *lazyLoginDriver) Login(ctx context.Context, request aistudio.IsolatedLoginRequest) (aistudio.IsolatedLoginResult, error) {
-	driver, err := lazy.resolve(ctx)
+	path, err := camoufoxnative.Prepare(ctx, proxy)
 	if err != nil {
 		return aistudio.IsolatedLoginResult{}, err
 	}
-	return driver.Login(ctx, request)
+	login, err := aistudio.NewNativeLoginDriver(path)
+	if err != nil {
+		return aistudio.IsolatedLoginResult{}, err
+	}
+	return login.Login(ctx, request)
+}
+
+// Verify 等 Camoufox 就绪后打开账户验证页并自动再核对，返回账户是否仍需验证（准备失败时保守返回 true）
+func (driver camoufoxLoginDriver) Verify(ctx context.Context, request aistudio.AccountVerifyRequest) (bool, error) {
+	proxy := ""
+	if driver.proxy != nil {
+		proxy = driver.proxy()
+	}
+	path, err := camoufoxnative.Prepare(ctx, proxy)
+	if err != nil {
+		return true, err
+	}
+	login, err := aistudio.NewNativeLoginDriver(path)
+	if err != nil {
+		return true, err
+	}
+	return login.Verify(ctx, request)
 }

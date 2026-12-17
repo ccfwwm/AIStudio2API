@@ -10,6 +10,7 @@ import {
   watch,
 } from 'vue'
 import { useI18n } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import ChatTurn from './ChatTurn.vue'
 import ItemsScrollbar, { type ScrollbarItem } from './ItemsScrollbar.vue'
 import { usePlayground } from './session'
@@ -24,14 +25,11 @@ const scroller = ref<HTMLElement>()
 const content = ref<HTMLElement>()
 const scrollbar = ref<InstanceType<typeof ItemsScrollbar>>()
 
-// streamingIndex 是正在生成的模型轮次下标
 const streamingIndex = computed(() => (session.running ? session.turns.length - 1 : -1))
-// renderBatch 是打开对话后每帧渲染的轮次数，长对话从末尾一批开始逐帧向前补齐
-const renderBatch = 1
-// firstShown 是已渲染的第一个轮次下标
+// renderBatch 是打开对话后每帧渲染的轮次数，长对话从末尾一批开始逐帧向前补齐，每帧翻倍到 maxRenderBatch
+let renderBatch = 1
+const maxRenderBatch = 12
 const firstShown = ref(0)
-// eager 是首批轮次的下标范围 [起, 止)，这些轮次的正文块始终全部排版、不按视口跳过，打开对话滚到末尾时可见部分已是实际高度
-const eager = ref<[number, number]>([0, 0])
 let filling = 0
 let fillFrame = 0
 // codeFont 是代码块的字体，首批轮次等它载入或载入失败后才排版，代码按最终字体换行，之后不因字体晚到而改变高度
@@ -42,30 +40,47 @@ function scheduleFill(first = false): void {
   fillFrame = requestAnimationFrame(() => (filling = window.setTimeout(() => void fill(first))))
 }
 
-// fill 向前多渲染一批轮次；首批不满一屏时在同一任务里继续向前补并滚到末尾，首次绘制即铺满可见区域，之后在可见区域上方每帧补一批，由浏览器的滚动锚定保持可见内容不动
+// fill 从末尾向前逐批补齐轮次：首批等待代码字体就绪并填满首屏后滚到底部
+// 后续批次在用户已停止跟随且停在临时顶部（scrollTop <= 1）时补偿新增高度以保持视口稳定
 async function fill(first: boolean): Promise<void> {
   if (first) await document.fonts.load(codeFont).catch(() => [])
+  const prevHeight = scroller.value?.scrollHeight ?? 0
+  const prevTop = scroller.value?.scrollTop ?? 0
   firstShown.value = Math.max(0, firstShown.value - renderBatch)
-  if (first) eager.value = [firstShown.value, eager.value[1]]
+  if (!first) renderBatch = Math.min(maxRenderBatch, renderBatch * 2)
   await nextTick()
   // 等待字体与更新期间切换对话时组件已卸载，补齐随之结束
   if (!scroller.value) return
+  const element = scroller.value
   if (first) {
-    const element = scroller.value
     if (firstShown.value > 0 && element.scrollHeight <= element.clientHeight) return fill(true)
     follow()
+  } else if (detached && prevTop <= 1 && element.scrollTop <= 1) {
+    const added = element.scrollHeight - prevHeight
+    if (added > 0) {
+      element.scrollTop += added
+      lastTop = element.scrollTop
+    }
   }
   if (firstShown.value > 0) scheduleFill()
 }
+// detached 表示用户向上滚动后停止自动跟随，回到底部时恢复
+// lastTop 为判断向上滚动的基准位置（跟随时取跟随目标，其余取当前位置），lastHeight 为当时的可见高度
+let detached = false
+let lastTop = 0
+let lastHeight = 0
 watch(
   () => session.turns,
   (turns) => {
     cancelAnimationFrame(fillFrame)
     window.clearTimeout(filling)
-    // 长对话的末尾一批也在下一帧之后渲染，不与打开对话时的页面更新挤在同一个任务里
-    firstShown.value = turns.length > renderBatch ? turns.length : 0
-    eager.value = [turns.length, turns.length]
+    detached = false
+    renderBatch = 1
+    // 长对话的末尾一批也在下一帧之后渲染，不与打开对话时的页面更新挤在同一个任务里；正在生成的末尾轮次尚无内容，不计入已有轮次
+    const settled = session.running ? turns.length - 1 : turns.length
+    firstShown.value = settled > renderBatch ? turns.length : 0
     if (firstShown.value > 0) scheduleFill(true)
+    else void nextTick(() => follow(true))
   },
   { immediate: true },
 )
@@ -78,7 +93,6 @@ const responseTurn = (index: number): boolean => {
     turn.parts.every((part) => part.functionResponse !== undefined)
   )
 }
-// responses 返回模型轮次之后紧跟的函数响应片段
 const responses = (index: number): Part[] | undefined =>
   responseTurn(index + 1) ? session.turns[index + 1]!.parts : undefined
 // scrollbarItems 与官网一致：每组连续的用户轮次一个导航点，提示为第一段文字的前 39 个字符
@@ -95,67 +109,63 @@ const scrollbarItems = computed<ScrollbarItem[]>(() => {
       group = turn.id
       items.push({
         id: turn.id,
-        label: text ? (text.length > 39 ? `${text.slice(0, 39)}...` : text) : t('pg.userTurn'),
+        label: text ? truncateCodePoints(text, 39, '...') : t('pg.userTurn'),
       })
     }
   }
   return items
 })
 
-// detached 表示用户向上滚动后停止跟随，回到底部时恢复；lastTop 是上一次滚动事件或自动跟随设定的位置，lastHeight 是当时的可见高度
-let detached = false
-let lastTop = 0
-let lastHeight = 0
 let scrollingTimer = 0
 const scrolled = ref(false)
 const scrollable = ref(false)
 const atBottom = ref(true)
 const userScrolling = ref(false)
 
-// measure 记录对话是否可滚动、是否位于底部
+// measure 更新对话是否可滚动以及是否处于底部（1px 误差内）
 function measure(): void {
   const element = scroller.value!
   scrollable.value = element.scrollHeight > element.clientHeight
-  atBottom.value = element.scrollTop >= element.scrollHeight - element.clientHeight
+  atBottom.value = element.scrollTop >= element.scrollHeight - element.clientHeight - 1
 }
 
-// follow 与官网 ms-autoscroll-container 一致：没有停止跟随时滚到底部，force 先恢复跟随；内容变矮使位置被截短时同样记录新的底部
+// follow 滚到底部；已解除自动跟随时跳过，force 为 true 时重新跟随
 function follow(force = false): void {
-  const element = scroller.value!
+  const element = scroller.value
+  if (!element) return
   if (force) detached = false
   if (detached) return
   const max = element.scrollHeight - element.clientHeight
   lastTop = max
   lastHeight = element.clientHeight
-  if (element.scrollTop >= max) return
+  if (element.scrollTop >= max - 1) return
   element.scrollTop = max
   atBottom.value = true
 }
 
-// onScroll 用户向上滚动任意距离即停止跟随，滚到底部恢复跟随；可见高度增加使位置被截短的距离不算向上滚动
+// onScroll 在向上滚动超过 1 + grown（容忍子像素舍入与视口增高）时解除自动跟随，回到底部时恢复
 function onScroll(): void {
   const element = scroller.value!
   const max = element.scrollHeight - element.clientHeight
-  const top = Math.max(0, Math.floor(element.scrollTop))
-  const bottom = top >= max
+  const rawTop = Math.max(0, element.scrollTop)
+  const bottom = rawTop >= max - 1
   const grown = Math.max(0, element.clientHeight - lastHeight)
-  if (lastTop <= max && lastTop - top > 1 + grown) detached = true
+  if (lastTop <= max && lastTop - rawTop > 1 + grown) detached = true
   if (bottom) detached = false
-  lastTop = top
+  if (detached || bottom || rawTop > lastTop) lastTop = bottom ? max : rawTop
   lastHeight = element.clientHeight
-  scrolled.value = top > 0
+  scrolled.value = rawTop > 0
   atBottom.value = bottom
   userScrolling.value = true
   window.clearTimeout(scrollingTimer)
   scrollingTimer = window.setTimeout(() => (userScrolling.value = false), 200)
 }
 
-// resize 在内容或容器尺寸变化时跟随到底部
+// resize 在内容或容器尺寸变化时跟随到底部，编辑轮次时不跳转滚动位置
 const resize = new ResizeObserver(() => {
-  follow()
+  if (!content.value?.querySelector('.edit-textarea')) follow()
   measure()
 })
-// observe 观察对话内容与滚动容器的尺寸
 function observe(): void {
   resize.observe(content.value!)
   resize.observe(scroller.value!)
@@ -164,7 +174,8 @@ function observe(): void {
 onMounted(observe)
 onDeactivated(() => resize.disconnect())
 onActivated(() => {
-  scroller.value!.scrollTop = lastTop
+  if (!scroller.value) return
+  scroller.value.scrollTop = lastTop
   observe()
 })
 watch(
@@ -211,7 +222,6 @@ onUnmounted(() => {
         <template v-for="(turn, index) in session.turns" :key="turn.id">
           <ChatTurn
             v-if="index >= firstShown && !responseTurn(index)"
-            :class="{ eager: index >= eager[0] && index < eager[1] }"
             :turn="turn"
             :index="index"
             :streaming="index === streamingIndex"
@@ -249,7 +259,7 @@ onUnmounted(() => {
   margin-top: 12px;
   overflow-y: auto;
   padding-top: var(--ms-autoscroll-container-padding-top);
-  container-type: size;
+  container-type: inline-size;
   outline: none;
   scrollbar-width: none;
 }
@@ -289,10 +299,6 @@ onUnmounted(() => {
 
 .side-by-side .chat-session-content {
   padding: 0 0 24px;
-}
-
-.chat-session-content :deep(.chat-turn.eager .cmark-node > *) {
-  content-visibility: visible;
 }
 
 .bottom-overlay {

@@ -1,4 +1,4 @@
-// bytesToBase64 把字节编码为 Base64
+// bytesToBase64 按 32 KiB 分块编码，避免 String.fromCharCode 展开大数组触发调用栈溢出
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = ''
   for (let index = 0; index < bytes.length; index += 0x8000)
@@ -6,9 +6,11 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
-// base64Bytes 把 Base64 文本解码为字节
 export function base64Bytes(data: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(data), (char) => char.charCodeAt(0))
+  const binary = atob(data)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+  return bytes
 }
 
 // pcmToWav 把 16 位小端 PCM 片段封装为 WAV

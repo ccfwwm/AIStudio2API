@@ -57,6 +57,8 @@ type VideoRequest struct {
 	StartImage      *VideoImage
 	LastImage       *VideoImage
 	ReferenceImages []*VideoImage
+	// Share 覆盖设置里是否分享结果视频，为空时按设置
+	Share *bool
 	// TaskContext 返回后台视频任务的上下文：生成服务停止时取消，期限从任务开始计算
 	TaskContext func() (context.Context, context.CancelFunc, error)
 }
@@ -80,6 +82,8 @@ type VideoOperation struct {
 	Missing string
 	// Failure 为视频生成失败的错误
 	Failure error
+	// Shared 表示结果视频要设为知道链接的任何人可查看；有结果文件时该文件已分享
+	Shared bool
 }
 
 // IsVideoModel 表示模型经 generateContent 输出视频（如 Omni），能完成视频长任务
@@ -180,15 +184,19 @@ func videoResultName(account *Account, now time.Time) (string, error) {
 	return "Video " + now.In(location).Format("January 02, 2006 - 3:04PM") + ".mp4", nil
 }
 
-// ListVideos 刷新全部账户 runtime-state 后返回视频任务的持久元数据，按创建时间从新到旧排列
+// ListVideos 刷新可见账户 runtime-state 后返回当前 API key 可见的视频任务持久元数据，按创建时间从新到旧排列
 func (s *PooledService) ListVideos(ctx context.Context) ([]VideoOperation, error) {
-	if err := s.pool.refreshAllRuntimes(ctx); err != nil {
+	bound, allowed := s.pool.apiKeyScope(ctx)
+	if err := s.pool.refreshRuntimes(ctx, bound, allowed); err != nil {
 		return nil, err
 	}
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
 	videos := []VideoOperation{}
 	for resourceID, accountID := range s.pool.resources {
+		if bound && !accountAllowed(allowed, accountID) {
+			continue
+		}
 		binding := s.pool.byID[accountID].runtime.Resources[resourceID]
 		if binding.Kind != "video-operation" || binding.Video == nil {
 			continue
@@ -234,6 +242,7 @@ func applyVideoOperationBinding(operation *VideoOperation, binding ResourceBindi
 	operation.CreatedAt = binding.CreatedAt
 	operation.Prompt = binding.Video.Prompt
 	operation.CompletedAt = binding.Video.CompletedAt
+	operation.Shared = binding.Video.Shared
 	if binding.Video.File != "" {
 		operation.ExpiresAt = binding.expiresAt().Unix()
 	}
@@ -318,13 +327,12 @@ func AspectRatioLog(value string) (float64, bool) {
 	return math.Log(width) - math.Log(height), true
 }
 
-// videoDurationSeconds 解析视频时长选项的秒数
 func videoDurationSeconds(value string) (float64, bool) {
 	seconds, err := strconv.Atoi(strings.TrimSpace(value))
 	return float64(seconds), err == nil
 }
 
-// videoResolutionHeight 返回 720p、4k 等视频分辨率的像素高度
+// videoResolutionHeight 返回 720p、4k 等视频分辨率的像素高度（k 后缀按 540 像素折算，如 4k=2160）
 func videoResolutionHeight(value string) (float64, bool) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	scale := 0

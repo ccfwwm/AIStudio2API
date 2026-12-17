@@ -16,14 +16,25 @@ export interface DriveFile {
 // driveNames 记录从 Drive 选择的文件 URI 对应的文件名
 export const driveNames = reactive(new Map<string, string>())
 
-// listDriveFiles 经本服务 Files API 列出已上传的文件
 export async function listDriveFiles(): Promise<DriveFile[]> {
   const response = await fetch('/v1beta/files?pageSize=100', { headers: filesHeaders() })
   if (!response.ok) throw new Error(await response.text())
   return ((await response.json()) as { files?: DriveFile[] }).files ?? []
 }
 
-// filesHeaders 返回调用本服务 Files API 的请求头，设置了 API 密钥时带上密钥
+export async function driveFileExists(
+  fileUri: string,
+  signal: AbortSignal | null = null,
+): Promise<boolean> {
+  const name = fileUri.split('/files/')[1]
+  if (!name) return false
+  const response = await fetch(`/v1beta/files/${encodeURIComponent(name)}`, {
+    headers: filesHeaders(),
+    signal,
+  })
+  return response.status !== 404
+}
+
 function filesHeaders(): Headers {
   const headers = new Headers()
   const key = apiKey()
@@ -31,8 +42,12 @@ function filesHeaders(): Headers {
   return headers
 }
 
-// uploadDriveFile 与官网一致在附件加入时经本服务 Files API 把文件上传到账户的 Drive，返回上传后的文件
-export async function uploadDriveFile(file: Blob, name: string): Promise<DriveFile> {
+// uploadDriveFile 与官网一致在附件加入时经本服务 Files API 把文件上传到账户的 Drive，返回上传后的文件；signal 中止时上传随之中止
+export async function uploadDriveFile(
+  file: Blob,
+  name: string,
+  signal: AbortSignal | null = null,
+): Promise<DriveFile> {
   const form = new FormData()
   form.append('metadata', JSON.stringify({ file: { displayName: name } }))
   form.append('file', file, name)
@@ -40,6 +55,7 @@ export async function uploadDriveFile(file: Blob, name: string): Promise<DriveFi
     method: 'POST',
     headers: filesHeaders(),
     body: form,
+    signal,
   })
   if (!response.ok) throw new Error(await response.text())
   return ((await response.json()) as { file: DriveFile }).file

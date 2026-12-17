@@ -3,20 +3,23 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// Embed 跟踪 Build 通道 embedding 使用的账户、通道与输入 token
+// Embed 调度 Build 通道账户执行 embedding，登记活动请求、访问日志与 WAA 恢复回调（见 docs/protocol.md「Embeddings」）
 func (service *trackedService) Embed(ctx context.Context, request aistudio.EmbeddingRequest) (aistudio.EmbeddingResult, error) {
 	request.Model = service.mappedModel(request.Model)
 	api.SetAccessLogTarget(ctx, request.Model, "")
 	api.StartAccessLog(ctx)
 	request.Model = service.catalogModelID(ctx, request.Model)
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	if err := service.modelUnavailable(request.Model); err != nil {
+		api.SetAccessLogError(ctx, err)
+		return aistudio.EmbeddingResult{}, err
+	}
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
 	if err != nil {
 		api.SetAccessLogError(ctx, err)
@@ -26,6 +29,7 @@ func (service *trackedService) Embed(ctx context.Context, request aistudio.Embed
 	service.requests.start(aistudio.GenerateRequest{ID: request.ID, Model: request.Model}, cancel)
 	request.CandidateAccountIDs, err = service.embeddingCandidates(requestCtx, modelID)
 	if err != nil {
+		err = endedRequestError(requestCtx, err)
 		api.SetAccessLogError(requestCtx, err)
 		service.requests.finish(request.ID, finalRequestState(err))
 		return aistudio.EmbeddingResult{}, err
@@ -33,9 +37,7 @@ func (service *trackedService) Embed(ctx context.Context, request aistudio.Embed
 	workerGenerations := make(map[string]uint64)
 	recoveredWorkers := make(map[string]struct{})
 	request.ObserveAccountFailure = func(accountID string, cause error) {
-		service.requests.logRequestProgress(request.ID, service.accountLabel(accountID), "WARN", fmt.Sprintf(
-			"账号切换 | 模型=%s\n原因: %s", modelID, strings.TrimSpace(cause.Error()),
-		))
+		service.requests.logRequestProgress(request.ID, service.accountLabel(accountID), "WARN", "账号切换", attemptFields(modelID, cause)...)
 	}
 	request.RecoverWAARuntime = func(recoveryCtx context.Context, accountID string, cause error) (bool, error) {
 		workerFailed := service.workers.WorkerFailed(accountID)
@@ -48,11 +50,12 @@ func (service *trackedService) Embed(ctx context.Context, request aistudio.Embed
 			true, workerFailed || aistudio.DefinitiveWAARuntimeFailure(cause),
 		)
 		if recovered && recoveryErr == nil {
-			service.requests.logRequestProgress(request.ID, service.accountLabel(accountID), "WARN", "WAA Worker 重建 | 模型="+modelID+" | 重放当前请求")
+			service.requests.logRequestProgress(request.ID, service.accountLabel(accountID), "WARN", "WAA Worker 重建，重放当前请求", "model", modelID)
 		}
 		return recovered, recoveryErr
 	}
-	observed := aistudio.ContextWithAccountSelectionObserver(requestCtx, func(account *aistudio.Account) {
+	observed := aistudio.ContextWithAccountSelectionObserver(requestCtx, func(lease *aistudio.AccountLease) {
+		account := lease.Account()
 		workerGenerations[account.ID] = service.workers.WorkerGeneration(account.ID)
 		api.SetAccessLogChannel(requestCtx, string(aistudio.ChannelBuild))
 		api.SetAccessLogTarget(requestCtx, modelID, account.Config.Label)
@@ -61,6 +64,7 @@ func (service *trackedService) Embed(ctx context.Context, request aistudio.Embed
 		service.requests.markChannel(request.ID, string(aistudio.ChannelBuild))
 	})
 	result, err := service.service.(aistudio.EmbeddingService).Embed(observed, request)
+	err = endedRequestError(requestCtx, err)
 	if err == nil {
 		api.SetAccessLogGenerationResult(requestCtx, &aistudio.Usage{InputTokens: result.TokenCount, TotalTokens: result.TokenCount}, 0)
 	}
@@ -95,7 +99,7 @@ func (service *trackedService) embeddingCandidates(ctx context.Context, modelID 
 	return candidates, nil
 }
 
-// Embed 由当前生成服务执行 embedding
+// Embed 持 manager.mu 读锁将 embedding 请求转发给当前生成服务
 func (manager *runtimeManager) Embed(ctx context.Context, request aistudio.EmbeddingRequest) (aistudio.EmbeddingResult, error) {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()

@@ -17,20 +17,20 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	http "github.com/bogdanfinn/fhttp"
-	tls_client "github.com/bogdanfinn/tls-client"
-	"github.com/bogdanfinn/tls-client/profiles"
+	http "github.com/Mag1cFall/fhttp"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
 // ErrCredentialsRejected 表示上游已拒绝保存的 Chrome 续签材料
 var ErrCredentialsRejected = errors.New("Chrome OAuth 续签材料失效")
 
-// multiloginStatusError 保留续签阶段和上游状态
 func multiloginStatusError(phase string, statusCode int, status string) error {
 	err := fmt.Errorf("OAuthMultilogin %s 阶段失败 HTTP %d status %s", phase, statusCode, status)
 	if status == "INVALID_TOKENS" {
@@ -39,8 +39,10 @@ func multiloginStatusError(phase string, statusCode int, status string) error {
 	return err
 }
 
-// multiloginURL 是 OAuthMultilogin 的地址
 var multiloginURL = "https://accounts.google.com/oauth/multilogin?source=ChromiumAccountReconcilorDice&reuseCookies=0"
+
+// gaiaURL 是解析 DBSC 相对刷新地址的 Gaia 地址
+var gaiaURL = &url.URL{Scheme: "https", Host: "accounts.google.com", Path: "/"}
 
 const (
 	oauthClientID     = "77185425430.apps.googleusercontent.com"
@@ -69,6 +71,36 @@ type multiloginResponse struct {
 			Challenge string `json:"challenge"`
 		} `json:"token_binding_retry_response"`
 	} `json:"failed_accounts"`
+	BoundSessions []struct {
+		IsDeviceBound bool   `json:"is_device_bound"`
+		Domain        string `json:"domain"`
+		Payload       *struct {
+			SessionID   string `json:"session_identifier"`
+			RefreshURL  string `json:"refresh_url"`
+			Credentials []struct {
+				Name string `json:"name"`
+			} `json:"credentials"`
+		} `json:"register_session_payload"`
+	} `json:"device_bound_session_info"`
+}
+
+// googleBoundSession 返回响应为 google.com 登记的 DBSC 会话，相对刷新地址按 Gaia 地址解析
+func (response multiloginResponse) googleBoundSession() *aistudio.BoundSession {
+	for _, session := range response.BoundSessions {
+		if !session.IsDeviceBound || session.Domain != "GOOGLE_COM" || session.Payload == nil {
+			continue
+		}
+		refreshURL, err := url.Parse(session.Payload.RefreshURL)
+		if err != nil {
+			return nil
+		}
+		bound := &aistudio.BoundSession{ID: session.Payload.SessionID, RefreshURL: gaiaURL.ResolveReference(refreshURL).String()}
+		for _, credential := range session.Payload.Credentials {
+			bound.Credentials = append(bound.Credentials, credential.Name)
+		}
+		return bound
+	}
+	return nil
 }
 
 type deviceBindingKey interface {
@@ -80,13 +112,12 @@ type deviceBindingKey interface {
 // multiloginHeaderOrder 是 Chrome GaiaAuthFetcher 发出 OAuthMultilogin 的请求头顺序
 var multiloginHeaderOrder = []string{"content-length", "authorization", "content-type", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "user-agent", "accept-encoding", "accept-language", "priority"}
 
-// chromeIdentity 是本机 Chrome profile 发出 Gaia 请求时的 User-Agent 与 Accept-Language
 type chromeIdentity struct {
 	userAgent      string
 	acceptLanguage string
 }
 
-// readChromeIdentity 按 User Data 的 Last Version 与 profile 的语言设置生成 Chrome 的 User-Agent 与 Accept-Language
+// readChromeIdentity 读取 Last Version 主版本与 profile 语言，构造对应 Chrome 的 UA 与 Accept-Language
 func readChromeIdentity(chromeRoot string, profile string) (chromeIdentity, error) {
 	version, err := os.ReadFile(filepath.Join(chromeRoot, "Last Version"))
 	if err != nil {
@@ -120,7 +151,8 @@ func profileLanguages(chromeRoot string, profile string) string {
 	return preferences.Intl.SelectedLanguages
 }
 
-// acceptLanguageHeader 按 Chromium HttpUtil 的 ExpandLanguageList 与 GenerateAcceptLanguageHeader 把语言设置展开为 Accept-Language
+// acceptLanguageHeader 按 Chromium HttpUtil（ExpandLanguageList/GenerateAcceptLanguageHeader）生成头
+// 为地区变体补全基础语言（x-/i- 私有前缀除外），并依次递减 q 权重（0.9 起最低 0.1）
 func acceptLanguageHeader(languages string) string {
 	items := strings.Split(languages, ",")
 	primary := func(language string) string {
@@ -159,21 +191,23 @@ func acceptLanguageHeader(languages string) string {
 	return header.String()
 }
 
-// fetchGoogleCookies 用 refresh token 经 OAuthMultilogin 取得 Google Cookie，有设备绑定密钥时走 DBSC 挑战与 HPKE 解密
-func fetchGoogleCookies(ctx context.Context, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte, proxyURL string) ([]multiloginCookie, error) {
-	client, err := newOAuthClient(proxyURL)
+// fetchGoogleCookies 用 refresh token 经 OAuthMultilogin 换取 Google Cookie
+// wrappedKey 为空时走无绑定 bearer 流程；非空时走 DBSC 挑战签名与 HPKE 解密，并返回 google.com 的 DBSC 会话登记
+func fetchGoogleCookies(ctx context.Context, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte, proxyURL string) ([]multiloginCookie, *aistudio.BoundSession, error) {
+	client, err := newOAuthClient(proxyURL, chromeIdle)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer client.CloseIdleConnections()
 	if len(wrappedKey) == 0 {
-		return fetchBearerCookies(ctx, client, identity, gaiaID, token)
+		cookies, err := fetchBearerCookies(ctx, client, identity, gaiaID, token)
+		return cookies, nil, err
 	}
 	return fetchBoundCookies(ctx, client, identity, gaiaID, token, wrappedKey)
 }
 
 // fetchBearerCookies 为没有设备绑定的 token 请求一次 OAuthMultilogin，返回明文 Cookie
-func fetchBearerCookies(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, gaiaID string, token string) ([]multiloginCookie, error) {
+func fetchBearerCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string) ([]multiloginCookie, error) {
 	status, response, err := requestMultilogin(ctx, client, identity, gaiaID, token, "")
 	if err != nil {
 		return nil, err
@@ -188,56 +222,55 @@ func fetchBearerCookies(ctx context.Context, client tls_client.HttpClient, ident
 }
 
 // fetchBoundCookies 为设备绑定的 token 取得 DBSC challenge、以设备密钥签发 assertion，再解密服务端返回的 Cookie
-func fetchBoundCookies(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte) ([]multiloginCookie, error) {
+func fetchBoundCookies(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, wrappedKey []byte) ([]multiloginCookie, *aistudio.BoundSession, error) {
 	bindingKey, err := openDeviceBindingKey(wrappedKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer bindingKey.Close()
 	spki, err := bindingKey.PublicKey()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	firstStatus, first, err := requestMultilogin(ctx, client, identity, gaiaID, token, assertionSentinel)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	challenge := findChallenge(first)
 	if first.Status != "RETRY" || challenge == "" {
-		return nil, multiloginStatusError("challenge", firstStatus, first.Status)
+		return nil, nil, multiloginStatusError("challenge", firstStatus, first.Status)
 	}
 
 	ephemeralPrivateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("生成 HPKE 临时密钥: %w", err)
+		return nil, nil, fmt.Errorf("生成 HPKE 临时密钥: %w", err)
 	}
 	assertion, err := createAssertion(bindingKey, spki, challenge, ephemeralPrivateKey.PublicKey().Bytes())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	secondStatus, second, err := requestMultilogin(ctx, client, identity, gaiaID, token, assertion)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if secondStatus != http.StatusOK || second.Status != "OK" {
-		return nil, multiloginStatusError("assertion", secondStatus, second.Status)
+		return nil, nil, multiloginStatusError("assertion", secondStatus, second.Status)
 	}
 	if len(second.Directed) == 0 || bytes.Equal(second.Directed, []byte("null")) {
-		return nil, fmt.Errorf("OAuthMultilogin 响应缺少 token_binding_directed_response")
+		return nil, nil, fmt.Errorf("OAuthMultilogin 响应缺少 token_binding_directed_response")
 	}
 	if err := checkMultiloginCookies(second.Cookies); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for index := range second.Cookies {
 		if second.Cookies[index].Value, err = hpkeOpen(ephemeralPrivateKey, second.Cookies[index].Value); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return second.Cookies, nil
+	return second.Cookies, second.googleBoundSession(), nil
 }
 
-// checkMultiloginCookies 核对 OAuthMultilogin 返回的 Cookie 带有名称、值、域，并包含 SAPISID 与 __Secure-1PSID
 func checkMultiloginCookies(cookies []multiloginCookie) error {
 	if len(cookies) == 0 {
 		return fmt.Errorf("OAuthMultilogin 响应缺少 Cookie")
@@ -260,25 +293,9 @@ func checkMultiloginCookies(cookies []multiloginCookie) error {
 	return nil
 }
 
-func newOAuthClient(proxyURL string) (tls_client.HttpClient, error) {
-	options := []tls_client.HttpClientOption{
-		tls_client.WithTimeoutSeconds(30),
-		tls_client.WithClientProfile(profiles.Chrome_146),
-		tls_client.WithNotFollowRedirects(),
-		tls_client.WithCookieJar(tls_client.NewCookieJar()),
-	}
-	if proxyURL != "" {
-		options = append(options, tls_client.WithProxyUrl(proxyURL))
-	}
-	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
-	if err != nil {
-		return nil, fmt.Errorf("创建 OAuth HTTP 客户端: %w", err)
-	}
-	return client, nil
-}
-
-// requestMultilogin 按 Chrome 的请求头发送一次 OAuthMultilogin：带 assertion 时用 MultiOAuth 头，没有设备绑定的 token 用 MultiBearer 头
-func requestMultilogin(ctx context.Context, client tls_client.HttpClient, identity chromeIdentity, gaiaID string, token string, assertion string) (int, multiloginResponse, error) {
+// requestMultilogin 按 Chrome 请求头顺序向 OAuthMultilogin 发送单次 POST（正文为单个空格，响应剥离 ")]}'" 前缀）
+// assertion 非空时使用 MultiOAuth 头，为空时使用 MultiBearer 头
+func requestMultilogin(ctx context.Context, client *http.Client, identity chromeIdentity, gaiaID string, token string, assertion string) (int, multiloginResponse, error) {
 	authorization := "MultiBearer " + token + ":" + gaiaID
 	if assertion != "" {
 		authorization = "MultiOAuth " + encodeMultiOAuthHeader(gaiaID, token, assertion)
@@ -326,6 +343,8 @@ func findChallenge(response multiloginResponse) string {
 	return ""
 }
 
+// encodeMultiOAuthHeader 手写编码 MultiOAuthHeader protobuf 并做无填充 base64url：
+// 外层 field 1 为账号子消息，内层 1=gaiaID、2=token、3=assertion
 func encodeMultiOAuthHeader(gaiaID string, token string, assertion string) string {
 	account := appendBytesField(nil, 1, []byte(gaiaID))
 	account = appendBytesField(account, 2, []byte(token))
@@ -333,6 +352,12 @@ func encodeMultiOAuthHeader(gaiaID string, token string, assertion string) strin
 	return base64.RawURLEncoding.EncodeToString(appendBytesField(nil, 1, account))
 }
 
+// createTinkHPKEKeyset 手写编码包含单把 X25519 公钥的 Tink Keyset protobuf（与 hpkeOpen 参数一致）：
+// - HpkeParams: 1=kem(1=DHKEM_X25519_HKDF_SHA256), 2=kdf(1=HKDF_SHA256), 3=aead(1=AES_128_GCM)
+// - HpkePublicKey: 1=version(0), 2=params, 3=public_key
+// - KeyData: 1=type_url, 2=value(HpkePublicKey), 3=key_material_type(3=ASYMMETRIC_PUBLIC)
+// - Keyset.Key: 1=key_data, 2=status(1=ENABLED), 3=key_id(1), 4=output_prefix_type(3=RAW)
+// - Keyset: 1=primary_key_id(1), 2=key
 func createTinkHPKEKeyset(publicKey []byte) []byte {
 	params := appendVarintField(nil, 1, 1)
 	params = appendVarintField(params, 2, 1)
@@ -416,13 +441,11 @@ func appendVarintField(output []byte, number int, value uint64) []byte {
 }
 
 func appendVarint(output []byte, value uint64) []byte {
-	for value >= 0x80 {
-		output = append(output, byte(value)|0x80)
-		value >>= 7
-	}
-	return append(output, byte(value))
+	return binary.AppendUvarint(output, value)
 }
 
+// parsePublicKeyBlob 解析 Windows CNG BCRYPT_ECCKEY_BLOB（P-256）并编码为 DER SPKI 公钥
+// 72 字节布局：4B dwMagic + 4B cbKey（小端，固定为 32）+ 32B 大端 X + 32B 大端 Y
 func parsePublicKeyBlob(blob []byte) ([]byte, error) {
 	if len(blob) != 72 || binary.LittleEndian.Uint32(blob[4:8]) != 32 {
 		return nil, fmt.Errorf("NCrypt ECDSA 公钥格式异常")

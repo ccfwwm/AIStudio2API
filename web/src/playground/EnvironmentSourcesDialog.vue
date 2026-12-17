@@ -14,11 +14,10 @@ import type { EnvironmentSource } from './types'
 
 const open = defineModel<boolean>('open', { required: true })
 const sources = defineModel<EnvironmentSource[]>('sources', { required: true })
+defineProps<{ readonly?: boolean }>()
 const { t } = useI18n()
 
-// draft 是对话框中尚未保存的源
 const draft = ref<EnvironmentSource[]>([])
-// selected 是右侧正在编辑的源的序号
 const selected = ref(0)
 watch(open, (value) => {
   if (!value) return
@@ -42,18 +41,15 @@ function add(kind: (typeof kinds)[number]): void {
   selected.value = draft.value.length - 1
 }
 
-// remove 删除一个源并选中第一个源
 function remove(index: number): void {
   draft.value.splice(index, 1)
   selected.value = 0
 }
 
-// setTarget 与官网一样把挂载路径补成以 / 开头
 function setTarget(value: string): void {
   if (current.value) current.value.target = value.startsWith('/') ? value : `/${value}`
 }
 
-// save 保存源并关闭对话框
 function save(): void {
   sources.value = draft.value
   open.value = false
@@ -75,7 +71,7 @@ function save(): void {
           <UiIcon :name="kinds.find((kind) => kind.type === source.type)!.icon" :size="16" />
           <span class="file-name">{{ source.target.replace(/^\//, '') }}</span>
         </button>
-        <div class="add-source-cell">
+        <div v-if="!readonly" class="add-source-cell">
           <DropdownMenuRoot :modal="false">
             <DropdownMenuTrigger
               v-tooltip.above="t('pg.addNewSource')"
@@ -107,10 +103,12 @@ function save(): void {
             <input
               ms-input
               :value="current.target"
+              :disabled="readonly"
               :aria-label="t('pg.mountingPath')"
               @change="setTarget(($event.target as HTMLInputElement).value)"
             />
             <button
+              v-if="!readonly"
               v-tooltip.left="t('pg.deleteFile')"
               type="button"
               ms-button
@@ -125,6 +123,7 @@ function save(): void {
         <textarea
           v-if="current.type === 'inline'"
           v-model="current.content"
+          :readonly="readonly"
           class="content-editor"
           spellcheck="false"
           :aria-label="t('pg.fileContent')"
@@ -136,6 +135,7 @@ function save(): void {
           <input
             v-model="current.source"
             ms-input
+            :disabled="readonly"
             :aria-label="current.type === 'gcs' ? t('pg.cloudStorageUri') : t('pg.repoUri')"
             :placeholder="
               t('pg.sourceUrlPlaceholder').replace(
@@ -151,7 +151,7 @@ function save(): void {
       <div v-else class="empty-state">
         <UiIcon name="folder" :size="32" />
         <p>{{ t('pg.noSourceYet') }}</p>
-        <DropdownMenuRoot :modal="false">
+        <DropdownMenuRoot v-if="!readonly" :modal="false">
           <DropdownMenuTrigger
             v-tooltip.below="t('pg.addNewSource')"
             ms-button
@@ -176,12 +176,23 @@ function save(): void {
       </div>
     </div>
     <template #actions>
-      <button type="button" ms-button class="ms-button-borderless" @click="open = false">
-        {{ t('common.cancel') }}
+      <button
+        v-if="readonly"
+        type="button"
+        ms-button
+        class="ms-button-primary"
+        @click="open = false"
+      >
+        {{ t('common.close') }}
       </button>
-      <button type="button" ms-button class="ms-button-primary" @click="save">
-        {{ t('common.save') }}
-      </button>
+      <template v-else>
+        <button type="button" ms-button class="ms-button-borderless" @click="open = false">
+          {{ t('common.cancel') }}
+        </button>
+        <button type="button" ms-button class="ms-button-primary" @click="save">
+          {{ t('common.save') }}
+        </button>
+      </template>
     </template>
   </UiDialog>
 </template>
@@ -273,7 +284,7 @@ function save(): void {
   outline: none;
   background: none;
   color: var(--color-v3-text);
-  font-family: var(--font-family-code);
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 20px;
   resize: none;

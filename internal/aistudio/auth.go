@@ -2,6 +2,8 @@ package aistudio
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 )
 
 // StateCookie 表示 Playwright storage state 中的 Cookie
+// 约束：Expires 单位为 Unix 秒，负值表示会话 Cookie；格式见 docs/protocol.md「storage-state.json 结构」
 type StateCookie struct {
 	Name         string  `json:"name"`
 	Value        string  `json:"value"`
@@ -65,6 +68,7 @@ type StorageOrigin struct {
 }
 
 // StorageState 表示可原样写回的 Playwright storage state
+// extra 保留顶层未知扩展字段（含 aistudio2api），见 docs/protocol.md「storage-state.json 结构」
 type StorageState struct {
 	Cookies []StateCookie   `json:"cookies"`
 	Origins []StorageOrigin `json:"origins"`
@@ -86,10 +90,19 @@ type ChromeOAuthMaterial struct {
 	WrappedBindingKey []byte `json:"wrapped_binding_key,omitempty"`
 }
 
+// BoundSession 是 OAuthMultilogin 登记的 Google DBSC 会话，以 OAuth 材料的设备绑定密钥刷新
+type BoundSession struct {
+	ID          string   `json:"id"`
+	RefreshURL  string   `json:"refresh_url"`
+	Credentials []string `json:"credentials"`
+}
+
 // AuthExtension 保存 aistudio2api 认证扩展
 type AuthExtension struct {
-	Source AuthSource           `json:"source"`
-	OAuth  *ChromeOAuthMaterial `json:"oauth,omitempty"`
+	Source      AuthSource           `json:"source"`
+	OAuth       *ChromeOAuthMaterial `json:"oauth,omitempty"`
+	Bound       *BoundSession        `json:"bound_session,omitempty"`
+	DeviceBound bool                 `json:"device_bound,omitempty"`
 }
 
 const authExtensionKey = "aistudio2api"
@@ -97,10 +110,12 @@ const authExtensionKey = "aistudio2api"
 // SetAuthExtension 写入 aistudio2api 认证扩展
 func (s *StorageState) SetAuthExtension(extension AuthExtension) {
 	raw, _ := json.Marshal(extension)
-	if s.extra == nil {
-		s.extra = make(map[string]json.RawMessage)
+	copied := make(map[string]json.RawMessage, len(s.extra)+1)
+	for key, value := range s.extra {
+		copied[key] = value
 	}
-	s.extra[authExtensionKey] = raw
+	copied[authExtensionKey] = raw
+	s.extra = copied
 }
 
 // AuthExtension 返回 aistudio2api 认证扩展
@@ -116,27 +131,197 @@ func (s StorageState) AuthExtension() (AuthExtension, bool, error) {
 	return extension, true, nil
 }
 
+// boundSIDTSMinFieldLength 是 DBSC 设备绑定会话 __Secure-1PSIDTS / __Secure-3PSIDTS 的 protobuf 字段 1 字节下限
+// 约束：DBSC 会话字段 1 为 53 至 55 字节，非绑定会话为 49 至 50 字节或无该 Cookie
+const boundSIDTSMinFieldLength = 52
+
+// HasBoundCookie 表示认证状态包含未分区的设备绑定 __Secure-1PSIDRTS Cookie
+func (s StorageState) HasBoundCookie() bool {
+	for _, cookie := range s.Cookies {
+		if cookie.PartitionKey == "" && cookie.Name == "__Secure-1PSIDRTS" {
+			return true
+		}
+	}
+	return false
+}
+
+// isBoundSIDTSValue 判断 sidts- 值解码后 protobuf 字段 1（tag 0x0a）长度是否达到 DBSC 下限
+func isBoundSIDTSValue(value string) bool {
+	encoded, ok := strings.CutPrefix(value, "sidts-")
+	if !ok || len(encoded) < 60 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(encoded, "="))
+	if err != nil || len(raw) < 2 || raw[0] != 0x0a {
+		return false
+	}
+	length, n := binary.Uvarint(raw[1:])
+	if n <= 0 || int(length) > len(raw)-1-n {
+		return false
+	}
+	return length >= boundSIDTSMinFieldLength
+}
+
+// HasBoundSIDTSCookie 表示认证状态包含未分区的 DBSC 设备绑定 __Secure-1PSIDTS 或 __Secure-3PSIDTS Cookie
+func (s StorageState) HasBoundSIDTSCookie() bool {
+	for _, cookie := range s.Cookies {
+		if cookie.PartitionKey != "" {
+			continue
+		}
+		if (cookie.Name == "__Secure-1PSIDTS" || cookie.Name == "__Secure-3PSIDTS") &&
+			strings.EqualFold(strings.TrimPrefix(cookie.Domain, "."), "google.com") &&
+			isBoundSIDTSValue(cookie.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasUnboundSIDTSCookie 表示认证状态包含未分区的非设备绑定 __Secure-1PSIDTS 或 __Secure-3PSIDTS Cookie
+// 约束：不含 1PSIDTS 的非绑定会话不需要轮换，仅已有非绑定 1PSIDTS 的会话才需定时 RotateCookies 维持新鲜
+func (s StorageState) HasUnboundSIDTSCookie() bool {
+	for _, cookie := range s.Cookies {
+		if cookie.PartitionKey != "" || cookie.Value == "" {
+			continue
+		}
+		if (cookie.Name == "__Secure-1PSIDTS" || cookie.Name == "__Secure-3PSIDTS") &&
+			strings.EqualFold(strings.TrimPrefix(cookie.Domain, "."), "google.com") &&
+			!isBoundSIDTSValue(cookie.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasBoundSessionCookie 表示认证状态包含 __Secure-1PSIDRTS 或 DBSC 载荷长度的 __Secure-1PSIDTS / __Secure-3PSIDTS
+func (s StorageState) HasBoundSessionCookie() bool {
+	return s.HasBoundCookie() || s.HasBoundSIDTSCookie()
+}
+
+// MarkDeviceBound 在缺少 Chrome OAuth 续签材料时持久化设备绑定会话标记，状态发生变化时返回 true
+func (s *StorageState) MarkDeviceBound() bool {
+	extension, exists, err := s.AuthExtension()
+	if err != nil {
+		return false
+	}
+	if exists && extension.OAuth != nil && strings.TrimSpace(extension.OAuth.RefreshToken) != "" {
+		return false
+	}
+	if exists && extension.DeviceBound {
+		return false
+	}
+	extension.DeviceBound = true
+	s.SetAuthExtension(extension)
+	return true
+}
+
+// needsMarkDeviceBound 判断状态是否含设备绑定 Cookie 且尚未持久化设备绑定标记
+func (s StorageState) needsMarkDeviceBound() bool {
+	if !s.HasBoundSessionCookie() {
+		return false
+	}
+	extension, exists, err := s.AuthExtension()
+	if err != nil {
+		return false
+	}
+	if exists && extension.OAuth != nil && strings.TrimSpace(extension.OAuth.RefreshToken) != "" {
+		return false
+	}
+	return !(exists && extension.DeviceBound)
+}
+
+// DeviceBoundSession 表示会话为设备绑定副本且缺少本地 Chrome OAuth 续签材料，约 2 小时内失效
+func (s StorageState) DeviceBoundSession() bool {
+	extension, exists, err := s.AuthExtension()
+	if err == nil && exists && extension.OAuth != nil && strings.TrimSpace(extension.OAuth.RefreshToken) != "" {
+		return false
+	}
+	if err == nil && exists && extension.DeviceBound {
+		return true
+	}
+	return s.HasBoundSessionCookie()
+}
+
+// HasLSID 报告认证状态在 accounts.google.com 上是否包含未过期的登录会话 Cookie
+func (s StorageState) HasLSID(now time.Time) bool {
+	if _, ok := s.CookieValue("LSID", "https://accounts.google.com/", now); ok {
+		return true
+	}
+	_, ok := s.CookieValue("__Host-1PLSID", "https://accounts.google.com/", now)
+	return ok
+}
+
+// BoundCookieLifetime 按 Chromium MinimumBoundCookieLifetime 返回 DBSC 绑定 Cookie 最短剩余时长
+// 任一绑定项缺失或已过期返回 0；会话 Cookie（Expires < 0）或超长过期值视为未到期
+func (s StorageState) BoundCookieLifetime(session BoundSession, now time.Time) time.Duration {
+	if len(session.Credentials) == 0 {
+		return 0
+	}
+	lifetime := time.Duration(1<<63 - 1)
+	for _, name := range session.Credentials {
+		remaining := time.Duration(0)
+		for _, cookie := range s.Cookies {
+			if cookie.PartitionKey != "" || cookie.Name != name || !strings.EqualFold(cookie.Domain, ".google.com") || cookie.Value == "" {
+				continue
+			}
+			if cookie.Expires < 0 || cookie.Expires > 9e9 {
+				remaining = lifetime
+			} else {
+				remaining = max(time.Unix(0, int64(cookie.Expires*1e9)).Sub(now), 0)
+			}
+		}
+		lifetime = min(lifetime, remaining)
+	}
+	return lifetime
+}
+
 // IsolatedLoginRequest 描述独立浏览器登录所需的稳定环境，View 不为空时登录画面显示在管理页登录窗口
 type IsolatedLoginRequest struct {
-	Directory string
-	Proxy     string
-	Locale    string
-	Timezone  string
-	View      *camoufoxnative.LiveView
+	Directory          string
+	Proxy              string
+	Locale             string
+	Timezone           string
+	View               *camoufoxnative.LiveView
+	OnLoggedIn         func(context.Context, IsolatedLoginResult) error
+	CheckVerification  func(context.Context, StorageState) (bool, error)
+	OnVerifyStep       func(string)
+	VerifyPollInterval time.Duration
 }
 
 // IsolatedLoginResult 返回独立浏览器导出的认证状态
 type IsolatedLoginResult struct {
-	StorageState StorageState
-	Email        string
-	VerifiedAt   time.Time
-	DriveError   string
-	CloseError   string
+	StorageState        StorageState
+	Email               string
+	VerifiedAt          time.Time
+	DriveError          string
+	CloseError          string
+	Saved               bool
+	VerificationPending bool
+	VerificationError   string
 }
 
 // IsolatedLoginDriver 定义独立浏览器登录
 type IsolatedLoginDriver interface {
 	Login(context.Context, IsolatedLoginRequest) (IsolatedLoginResult, error)
+}
+
+// AccountVerifyRequest 描述在独立浏览器中打开账户验证页所需的环境与核对回调
+type AccountVerifyRequest struct {
+	Directory         string
+	StorageState      StorageState
+	AuthUser          int
+	Proxy             string
+	Locale            string
+	Timezone          string
+	View              *camoufoxnative.LiveView
+	CheckVerification func(context.Context, StorageState) (bool, error)
+	OnVerifyStep      func(string)
+	PollInterval      time.Duration
+}
+
+// AccountVerifyDriver 定义在独立浏览器中打开账户验证页并自动再核对的能力
+type AccountVerifyDriver interface {
+	Verify(context.Context, AccountVerifyRequest) (bool, error)
 }
 
 // LoadStorageState 读取并校验 Playwright storage state
@@ -155,7 +340,7 @@ func LoadStorageState(filePath string) (StorageState, error) {
 	return state, nil
 }
 
-// WriteStorageState 原子写回 Playwright storage state
+// WriteStorageState 校验后以 0o600 权限原子写回 Playwright storage state
 func WriteStorageState(filePath string, state StorageState) error {
 	if err := state.Validate(); err != nil {
 		return err
@@ -192,40 +377,69 @@ func (s StorageState) Validate() error {
 	return nil
 }
 
-// CookieHeader 为目标 URL 构造当前有效的 Cookie 请求头
+// CookieHeader 为目标 URL 构造有效未分区 Cookie 头，按 path 长度降序、同长度保持原序
+// 规则见 docs/protocol.md「storage-state.json 结构」
 func (s StorageState) CookieHeader(targetURL string, now time.Time) (string, error) {
 	target, err := url.Parse(targetURL)
 	if err != nil {
 		return "", err
 	}
-	type candidate struct {
-		cookie StateCookie
-		index  int
-	}
-	candidates := make([]candidate, 0, len(s.Cookies))
-	for index, cookie := range s.Cookies {
-		if cookie.Value == "" || cookie.Expires >= 0 && cookie.Expires <= float64(now.UnixNano())/1e9 {
+	nowSec := float64(now.UnixNano()) / 1e9
+	isHTTPS := strings.EqualFold(target.Scheme, "https")
+	host := target.Hostname()
+	reqPath := target.EscapedPath()
+	var idxBuf [64]int
+	indices := idxBuf[:0]
+	samePathLen := true
+	firstPathLen := -1
+	totalLen := 0
+	for index := range s.Cookies {
+		cookie := &s.Cookies[index]
+		if cookie.PartitionKey != "" || cookie.Value == "" || (cookie.Expires >= 0 && cookie.Expires <= nowSec) {
 			continue
 		}
-		if cookie.Secure && !strings.EqualFold(target.Scheme, "https") {
+		if cookie.Secure && !isHTTPS {
 			continue
 		}
-		if !cookieDomainMatches(cookie.Domain, target.Hostname()) || !cookiePathMatches(cookie.Path, target.EscapedPath()) {
+		if !cookieDomainMatches(cookie.Domain, host) || !cookiePathMatches(cookie.Path, reqPath) {
 			continue
 		}
-		candidates = append(candidates, candidate{cookie: cookie, index: index})
-	}
-	sort.SliceStable(candidates, func(left, right int) bool {
-		if len(candidates[left].cookie.Path) == len(candidates[right].cookie.Path) {
-			return candidates[left].index < candidates[right].index
+		if firstPathLen < 0 {
+			firstPathLen = len(cookie.Path)
+		} else if len(cookie.Path) != firstPathLen {
+			samePathLen = false
 		}
-		return len(candidates[left].cookie.Path) > len(candidates[right].cookie.Path)
-	})
-	parts := make([]string, 0, len(candidates))
-	for _, item := range candidates {
-		parts = append(parts, item.cookie.Name+"="+item.cookie.Value)
+		if len(indices) > 0 {
+			totalLen += 2
+		}
+		totalLen += len(cookie.Name) + 1 + len(cookie.Value)
+		indices = append(indices, index)
 	}
-	return strings.Join(parts, "; "), nil
+	if len(indices) == 0 {
+		return "", nil
+	}
+	if !samePathLen {
+		sort.SliceStable(indices, func(left, right int) bool {
+			li, ri := indices[left], indices[right]
+			lp, rp := len(s.Cookies[li].Path), len(s.Cookies[ri].Path)
+			if lp == rp {
+				return li < ri
+			}
+			return lp > rp
+		})
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	for i, index := range indices {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		cookie := &s.Cookies[index]
+		b.WriteString(cookie.Name)
+		b.WriteByte('=')
+		b.WriteString(cookie.Value)
+	}
+	return b.String(), nil
 }
 
 // CookieValue 返回目标 URL 下最具体的同名 Cookie
@@ -234,19 +448,24 @@ func (s StorageState) CookieValue(name string, targetURL string, now time.Time) 
 	if err != nil {
 		return "", false
 	}
+	return s.cookieValueFor(name, target.Hostname(), target.EscapedPath(), strings.EqualFold(target.Scheme, "https"), float64(now.UnixNano())/1e9)
+}
+
+func (s StorageState) cookieValueFor(name, host, reqPath string, isHTTPS bool, nowSec float64) (string, bool) {
 	selectedPath := -1
 	selected := ""
-	for _, cookie := range s.Cookies {
-		if cookie.Name != name || cookie.Value == "" {
+	for index := range s.Cookies {
+		cookie := &s.Cookies[index]
+		if cookie.PartitionKey != "" || cookie.Name != name || cookie.Value == "" {
 			continue
 		}
-		if cookie.Expires >= 0 && cookie.Expires <= float64(now.UnixNano())/1e9 {
+		if cookie.Expires >= 0 && cookie.Expires <= nowSec {
 			continue
 		}
-		if cookie.Secure && !strings.EqualFold(target.Scheme, "https") {
+		if cookie.Secure && !isHTTPS {
 			continue
 		}
-		if !cookieDomainMatches(cookie.Domain, target.Hostname()) || !cookiePathMatches(cookie.Path, target.EscapedPath()) {
+		if !cookieDomainMatches(cookie.Domain, host) || !cookiePathMatches(cookie.Path, reqPath) {
 			continue
 		}
 		if len(cookie.Path) > selectedPath {
@@ -257,22 +476,29 @@ func (s StorageState) CookieValue(name string, targetURL string, now time.Time) 
 	return selected, selectedPath >= 0
 }
 
-// MergeSetCookieHeaders 将响应轮换的 Cookie 合并到 storage state，替换的 Cookie 保留原有位置
+// MergeSetCookieHeaders 将响应 Set-Cookie 合并到未分区条目：替换保留原位、新项追加末尾、过期删除
 func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string, now time.Time) error {
 	source, err := url.Parse(sourceURL)
 	if err != nil {
 		return err
 	}
+	parsed := make([]*http.Cookie, 0, len(headers))
 	for _, header := range headers {
 		response := http.Response{Header: http.Header{"Set-Cookie": []string{header}}}
 		cookies := response.Cookies()
 		if len(cookies) != 1 {
 			return fmt.Errorf("Set-Cookie 格式无效")
 		}
-		incoming := cookies[0]
-		domain := strings.ToLower(incoming.Domain)
-		if domain == "" {
+		parsed = append(parsed, cookies[0])
+	}
+	for _, incoming := range parsed {
+		rawDomain := strings.ToLower(strings.TrimSpace(incoming.Domain))
+		domainCookie := rawDomain != ""
+		domain := rawDomain
+		if !domainCookie {
 			domain = strings.ToLower(source.Hostname())
+		} else if !strings.HasPrefix(domain, ".") {
+			domain = "." + domain
 		}
 		cookiePath := incoming.Path
 		if cookiePath == "" {
@@ -280,12 +506,16 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 		index := -1
 		for existingIndex, existing := range s.Cookies {
-			if existing.Name == incoming.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cookiePath && existing.PartitionKey == "" {
+			if existing.Name != incoming.Name || existing.Path != cookiePath || existing.PartitionKey != "" {
+				continue
+			}
+			if sameCookieDomain(existing.Domain, domain, domainCookie) {
 				index = existingIndex
 				break
 			}
 		}
-		if incoming.MaxAge < 0 || !incoming.Expires.IsZero() && !incoming.Expires.After(now) {
+		expired := incoming.MaxAge < 0 || (incoming.MaxAge == 0 && !incoming.Expires.IsZero() && !incoming.Expires.After(now))
+		if expired {
 			if index >= 0 {
 				s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
 			}
@@ -314,6 +544,17 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 	}
 	return nil
+}
+
+// sameCookieDomain 比较既有 Cookie 与新 Cookie 的域是否一致；带 Domain 属性的 Cookie 忽略前导点差异
+func sameCookieDomain(existing string, incoming string, domainCookie bool) bool {
+	if strings.EqualFold(existing, incoming) {
+		return true
+	}
+	if !domainCookie {
+		return false
+	}
+	return strings.EqualFold(strings.TrimPrefix(existing, "."), strings.TrimPrefix(incoming, "."))
 }
 
 // MarshalJSON 保留 storage state 的扩展根字段
@@ -370,9 +611,14 @@ func (s *StorageState) UnmarshalJSON(data []byte) error {
 }
 
 func cookieDomainMatches(cookieDomain string, hostname string) bool {
-	domain := strings.TrimPrefix(strings.ToLower(cookieDomain), ".")
-	host := strings.ToLower(hostname)
-	return host == domain || strings.HasSuffix(host, "."+domain)
+	domain := strings.TrimPrefix(cookieDomain, ".")
+	if len(hostname) == len(domain) {
+		return strings.EqualFold(hostname, domain)
+	}
+	if len(hostname) > len(domain) && hostname[len(hostname)-len(domain)-1] == '.' {
+		return strings.EqualFold(hostname[len(hostname)-len(domain):], domain)
+	}
+	return false
 }
 
 func cookiePathMatches(cookiePath string, requestPath string) bool {
@@ -407,14 +653,26 @@ func sameSiteText(value http.SameSite) string {
 }
 
 func atomicWriteFile(filePath string, data []byte, mode os.FileMode) error {
+	return atomicWrite(filePath, data, mode, true)
+}
+
+// atomicWriteExistingDirFile 原子写入已有目录中的文件，父目录不存在时返回错误而不重建目录
+func atomicWriteExistingDirFile(filePath string, data []byte, mode os.FileMode) error {
+	return atomicWrite(filePath, data, mode, false)
+}
+
+func atomicWrite(filePath string, data []byte, mode os.FileMode, createDir bool) error {
 	target, err := filepath.Abs(filePath)
 	if err != nil {
 		return fmt.Errorf("解析文件路径: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return fmt.Errorf("创建文件目录: %w", err)
+	dir := filepath.Dir(target)
+	if createDir {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("创建文件目录: %w", err)
+		}
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+"-*.tmp")
+	temporary, err := os.CreateTemp(dir, "."+filepath.Base(target)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("创建临时文件: %w", err)
 	}

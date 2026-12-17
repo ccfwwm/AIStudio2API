@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import {
   DialogClose,
   DialogContent,
@@ -9,26 +9,36 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
+import { copyText as writeClipboard } from '@/clipboard'
 import { useI18n } from '@/i18n'
 import UiIcon from './UiIcon.vue'
 
-defineProps<{
+const props = defineProps<{
   open: boolean
   title: string
   description?: string | undefined
   copyText?: string | undefined
+  narrow?: boolean
 }>()
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const copied = ref(false)
-// clipboardAvailable 表示页面处于可使用剪贴板 API 的安全上下文
-const clipboardAvailable = window.isSecureContext
+// opener 在打开瞬间同步捕获原焦点元素，关闭后归还焦点
+let opener: Element | null = null
+watch(
+  () => props.open,
+  (open) => {
+    if (open) opener = document.activeElement
+  },
+  { flush: 'sync' },
+)
+let copyTimer: number | undefined
 
-// copy 复制完整正文并短暂显示已复制
 async function copy(text: string): Promise<void> {
-  await navigator.clipboard.writeText(text)
+  if (!(await writeClipboard(text))) return
   copied.value = true
-  window.setTimeout(() => (copied.value = false), 1200)
+  window.clearTimeout(copyTimer)
+  copyTimer = window.setTimeout(() => (copied.value = false), 1200)
 }
 </script>
 
@@ -37,7 +47,9 @@ async function copy(text: string): Promise<void> {
     <DialogPortal>
       <DialogOverlay class="fixed inset-0 z-[70] bg-black/60" />
       <DialogContent
-        class="detail-dialog fixed top-1/2 left-1/2 z-[71] flex max-h-[85vh] w-[calc(100vw-2rem)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col rounded-lg border border-line bg-panel shadow-2xl focus:outline-none"
+        class="detail-dialog fixed top-1/2 left-1/2 z-[71] flex max-h-[85vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-lg border border-line bg-panel shadow-2xl focus:outline-none"
+        :class="narrow ? 'max-w-xl' : 'max-w-3xl'"
+        @close-auto-focus.prevent="(opener as HTMLElement | null)?.focus()"
       >
         <header class="flex items-start gap-3 border-b border-line px-5 py-4">
           <div class="min-w-0 flex-1">
@@ -52,15 +64,26 @@ async function copy(text: string): Promise<void> {
             </DialogDescription>
           </div>
           <button
-            v-if="copyText && clipboardAvailable"
+            v-if="copyText"
             type="button"
             class="flex shrink-0 items-center gap-1 rounded px-2 py-1 text-xs text-gray-400 hover:bg-raised hover:text-white"
             @click="copy(copyText)"
           >
             <UiIcon :name="copied ? 'check' : 'copy'" :size="12" />
-            {{ copied ? t('common.copied') : t('common.copy') }}
+            <span class="grid text-left whitespace-nowrap">
+              <span class="[grid-area:1/1]" :class="{ invisible: copied }" :aria-hidden="copied">{{
+                t('common.copy')
+              }}</span>
+              <span
+                class="[grid-area:1/1]"
+                :class="{ invisible: !copied }"
+                :aria-hidden="!copied"
+                >{{ t('common.copied') }}</span
+              >
+            </span>
           </button>
           <DialogClose
+            v-tooltip="t('common.close')"
             class="shrink-0 rounded p-1 text-gray-500 hover:bg-raised hover:text-white"
             :aria-label="t('common.close')"
           >

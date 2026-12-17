@@ -13,15 +13,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
-// requestBodyLimit 是单个请求或响应正文保存的最大字节数
+// requestBodyLimit 是请求正文与响应正文各自保存的最大字节数
 const requestBodyLimit = 64 << 10
 
-// usageMaxSpan 是一次用量查询允许的最长时间范围
 const usageMaxSpan = 93 * 24 * time.Hour
 
-// usageMaxBuckets 是一次用量查询允许的最多分桶数
 const usageMaxBuckets = 1500
 
 // ErrRequestBodyNotFound 表示请求没有保存正文
@@ -32,18 +31,18 @@ type RequestLedger interface {
 	BodyCapture() bool
 	SaveBody(RequestBody)
 	Usage(context.Context, UsageQuery) (UsageReport, error)
+	UsagePairs(context.Context, UsageQuery) ([]UsagePair, error)
 	Records(context.Context, UsageRecordQuery) (UsageRecordPage, error)
 	ExportRecords(context.Context, UsageRecordQuery, io.Writer) error
 	RequestBody(context.Context, string) (RequestBody, error)
 }
 
 // UsageDimensions 是用量可筛选与分组的维度
-var UsageDimensions = []string{"model", "account", "channel", "protocol", "state"}
+var UsageDimensions = []string{"model", "account", "channel", "protocol", "state", "api_key"}
 
 // UsageFilters 按维度限定参与统计的请求，同一维度内多个取值为或关系
 type UsageFilters map[string][]string
 
-// UsageQuery 选择用量统计的时间范围、分桶、时区、筛选与堆叠维度
 type UsageQuery struct {
 	From     time.Time
 	To       time.Time
@@ -51,11 +50,10 @@ type UsageQuery struct {
 	Location *time.Location
 	Filters  UsageFilters
 	Stack    string
-	// SkipPairs 为真时报告不含账户与模型组合明细
-	SkipPairs bool
+	// Attempts 为真时 UsagePairs 按实际发往上游的尝试汇总各账户与模型的次数，含对冲落败、换号前失败与内容策略失败
+	Attempts bool
 }
 
-// UsageLatency 汇总一组请求的平均值与分位耗时
 type UsageLatency struct {
 	AvgMS float64 `json:"avg_ms"`
 	P50MS float64 `json:"p50_ms"`
@@ -79,6 +77,8 @@ type UsageStats struct {
 	FirstEvent      UsageLatency `json:"first_event"`
 	QueueAvgMS      float64      `json:"queue_avg_ms"`
 	LastAt          *time.Time   `json:"last_at,omitempty"`
+	// Searches 是上游响应带有 Google 搜索依据的请求数
+	Searches int64 `json:"searches"`
 }
 
 // UsageBucket 保存一个时间分桶的汇总与按 API 单价估算的美元费用
@@ -88,13 +88,21 @@ type UsageBucket struct {
 	UsageStats
 }
 
-// UsageGroup 保存一个维度取值的汇总
 type UsageGroup struct {
 	Key string `json:"key"`
 	UsageStats
+	// Upstream 是账户与模型维度中该行实际发往上游的生成调用，其余维度为空
+	Upstream *UsageUpstream `json:"upstream,omitempty"`
 }
 
-// UsagePair 保存账户与模型组合的汇总
+// UsageUpstream 汇总实际发往上游的生成调用，含换号前失败与对冲落败的每一次
+type UsageUpstream struct {
+	Calls     int64 `json:"calls"`
+	Succeeded int64 `json:"succeeded"`
+	Failed    int64 `json:"failed"`
+	Canceled  int64 `json:"canceled"`
+}
+
 type UsagePair struct {
 	Account string `json:"account"`
 	Model   string `json:"model"`
@@ -116,7 +124,6 @@ type UsageRecent struct {
 	Tokens   int64 `json:"tokens"`
 }
 
-// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、估算费用与未计价模型、逐桶趋势、堆叠序列、分项与筛选候选
 type UsageReport struct {
 	From           time.Time               `json:"from"`
 	To             time.Time               `json:"to"`
@@ -127,13 +134,13 @@ type UsageReport struct {
 	Previous       UsageStats              `json:"previous"`
 	Cost           float64                 `json:"cost"`
 	PreviousCost   float64                 `json:"previous_cost"`
+	APIKeyCost     map[string]float64      `json:"api_key_cost"`
 	UnpricedModels []string                `json:"unpriced_models"`
 	Recent         UsageRecent             `json:"recent"`
 	Buckets        []UsageBucket           `json:"buckets"`
 	StackBy        string                  `json:"stack_by"`
 	Series         []UsageSeries           `json:"series"`
 	Groups         map[string][]UsageGroup `json:"groups"`
-	Pairs          []UsagePair             `json:"pairs"`
 	Options        map[string][]string     `json:"options"`
 }
 
@@ -148,6 +155,14 @@ type RequestAttempt struct {
 	Superseded bool `json:"superseded,omitempty"`
 }
 
+// UpstreamCall 记录一次实际发往上游的生成调用
+type UpstreamCall struct {
+	Account     string `json:"account"`
+	Channel     string `json:"channel"`
+	State       string `json:"state,omitempty"`
+	RateLimited bool   `json:"rate_limited,omitempty"`
+}
+
 // FirstEventLatency 是一个模型与通道近期原请求首事件等待的 p95 与样本数
 type FirstEventLatency struct {
 	Model   string `json:"model"`
@@ -156,7 +171,6 @@ type FirstEventLatency struct {
 	P95MS   int64  `json:"p95_ms"`
 }
 
-// UsageRecordQuery 选择请求记录的时间范围、筛选、状态码、关键字与分页位置
 type UsageRecordQuery struct {
 	From    time.Time
 	To      time.Time
@@ -173,12 +187,11 @@ type UsageCursor struct {
 	ID   string
 }
 
-// EncodeUsageCursor 将分页位置编码为 URL 安全的字符串
+// EncodeUsageCursor 将分页游标编码为 base64url 字符串（格式为毫秒时间戳|ID）
 func EncodeUsageCursor(cursor UsageCursor) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(cursor.Time.UnixMilli(), 10) + "|" + cursor.ID))
 }
 
-// decodeUsageCursor 解析 EncodeUsageCursor 生成的分页位置
 func decodeUsageCursor(value string) (*UsageCursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
@@ -192,29 +205,48 @@ func decodeUsageCursor(value string) (*UsageCursor, error) {
 	return &UsageCursor{Time: time.UnixMilli(milliseconds).UTC(), ID: id}, nil
 }
 
-// UsageRecord 是一条已完成请求的账本记录
+// ProofPhasesMS 是生成 WAA proof 的分项毫秒数：等待操作锁、界面操作、等待 VM 重建与 VM 生成 proof
+type ProofPhasesMS struct {
+	LockMS        float64 `json:"lock_ms"`
+	InteractionMS float64 `json:"interaction_ms"`
+	RefreshMS     float64 `json:"refresh_ms"`
+	ComputeMS     float64 `json:"compute_ms"`
+}
+
 type UsageRecord struct {
-	ID              string           `json:"id"`
-	Time            time.Time        `json:"time"`
-	Protocol        string           `json:"protocol"`
-	Path            string           `json:"path"`
-	Model           string           `json:"model"`
-	Account         string           `json:"account"`
-	Channel         string           `json:"channel"`
-	Status          int              `json:"status"`
-	State           string           `json:"state"`
-	DurationMS      int64            `json:"duration_ms"`
-	FirstEventMS    int64            `json:"first_event_ms"`
-	QueueMS         int64            `json:"queue_ms"`
-	InputTokens     int64            `json:"input_tokens"`
-	CachedTokens    int64            `json:"cached_tokens"`
-	ReasoningTokens int64            `json:"reasoning_tokens"`
-	ReplyTokens     int64            `json:"reply_tokens"`
-	TotalTokens     int64            `json:"total_tokens"`
-	ToolCalls       int              `json:"tool_calls"`
-	Error           string           `json:"error"`
-	Attempts        []RequestAttempt `json:"attempts"`
-	HasBody         bool             `json:"has_body"`
+	ID                     string           `json:"id"`
+	Time                   time.Time        `json:"time"`
+	Protocol               string           `json:"protocol"`
+	Path                   string           `json:"path"`
+	Model                  string           `json:"model"`
+	Account                string           `json:"account"`
+	Channel                string           `json:"channel"`
+	APIKey                 string           `json:"api_key"`
+	Status                 int              `json:"status"`
+	State                  string           `json:"state"`
+	DurationMS             int64            `json:"duration_ms"`
+	FirstEventMS           int64            `json:"first_event_ms"`
+	LastOutputMS           int64            `json:"last_output_ms"`
+	FirstOutputTokens      int64            `json:"first_output_tokens"`
+	OutputChunks           int              `json:"output_chunks"`
+	ReasoningChunks        int              `json:"reasoning_chunks"`
+	MaxChunkGapMS          int64            `json:"max_chunk_gap_ms"`
+	NonStream              bool             `json:"non_stream"`
+	QueueMS                int64            `json:"queue_ms"`
+	ProofMS                int64            `json:"proof_ms"`
+	ProofPhases            ProofPhasesMS    `json:"proof_phases"`
+	InputTokens            int64            `json:"input_tokens"`
+	CachedTokens           int64            `json:"cached_tokens"`
+	ReasoningTokens        int64            `json:"reasoning_tokens"`
+	ReplyTokens            int64            `json:"reply_tokens"`
+	TotalTokens            int64            `json:"total_tokens"`
+	ToolCalls              int              `json:"tool_calls"`
+	ReplyTool              bool             `json:"reply_tool"`
+	ReplyToolCalls         int              `json:"reply_tool_calls"`
+	ReplyToolContinuations int              `json:"reply_tool_continuations"`
+	Error                  string           `json:"error"`
+	Attempts               []RequestAttempt `json:"attempts"`
+	HasBody                bool             `json:"has_body"`
 }
 
 // UsageRecordPage 是按完成时间倒序的一页请求记录，NextCursor 为空表示没有更早的记录
@@ -233,18 +265,16 @@ type RequestBody struct {
 	ResponseSize int64     `json:"response_size"`
 }
 
-// registerLedger 注册用量统计、请求记录与请求正文接口
 func (s *server) registerLedger(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/usage", s.handleUsage)
+	mux.HandleFunc("GET /api/usage/pairs", s.handleUsagePairs)
 	mux.HandleFunc("GET /api/usage/records", s.handleUsageRecords)
 	mux.HandleFunc("GET /api/usage/records.csv", s.handleUsageExport)
 	mux.HandleFunc("GET /api/requests/{id}/body", s.handleRequestBody)
 }
 
-// usageBucketSizes 是允许手动选择的分桶时长
 var usageBucketSizes = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 24 * time.Hour}
 
-// autoUsageBucket 按时间范围长度选择分桶时长
 func autoUsageBucket(span time.Duration) time.Duration {
 	switch {
 	case span <= 2*time.Hour:
@@ -257,7 +287,6 @@ func autoUsageBucket(span time.Duration) time.Duration {
 	return 24 * time.Hour
 }
 
-// parseUsageRange 读取 from 与 to，校验先后顺序与最长范围
 func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 	from, err := time.Parse(time.RFC3339, values.Get("from"))
 	if err != nil {
@@ -276,13 +305,13 @@ func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 	return from.UTC(), to.UTC(), nil
 }
 
-// parseUsageFilters 读取各维度的筛选值，逗号分隔多个取值，空值与重复值被忽略
+// parseUsageFilters 读取各维度的筛选值，逗号分隔多个取值，空字符串筛出该维度为空的记录，重复值被忽略
 func parseUsageFilters(values map[string][]string) UsageFilters {
 	filters := UsageFilters{}
 	for _, dimension := range UsageDimensions {
 		for _, value := range values[dimension] {
 			for _, item := range strings.Split(value, ",") {
-				if item = strings.TrimSpace(item); item != "" && !slices.Contains(filters[dimension], item) {
+				if item = strings.TrimSpace(item); !slices.Contains(filters[dimension], item) {
 					filters[dimension] = append(filters[dimension], item)
 				}
 			}
@@ -298,7 +327,7 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	query := UsageQuery{From: from, To: to, Location: time.UTC, Filters: parseUsageFilters(values), Stack: "model", SkipPairs: values.Get("pairs") == "0"}
+	query := UsageQuery{From: from, To: to, Location: time.UTC, Filters: parseUsageFilters(values), Stack: "model"}
 	if name := values.Get("tz"); name != "" {
 		if query.Location, err = time.LoadLocation(name); err != nil {
 			writeAdminError(w, http.StatusBadRequest, "invalid_request", "tz 必须是 IANA 时区名")
@@ -320,7 +349,7 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	if value := values.Get("stack"); value != "" {
 		if !slices.Contains(UsageDimensions, value) {
-			writeAdminError(w, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、channel、protocol 或 state")
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、channel、protocol、state 或 api_key")
 			return
 		}
 		query.Stack = value
@@ -333,7 +362,22 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-// parseUsageRecordQuery 读取请求记录的范围、筛选、状态码、关键字与分页参数
+func (s *server) handleUsagePairs(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()
+	from, to, err := parseUsageRange(values)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	attempts := values.Get("attempts") == "1" || strings.EqualFold(values.Get("attempts"), "true")
+	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values), Attempts: attempts})
+	if err != nil {
+		writeAdminError(w, statusFromError(err), "usage_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]UsagePair{"pairs": pairs})
+}
+
 func parseUsageRecordQuery(r *http.Request) (UsageRecordQuery, error) {
 	values := r.URL.Query()
 	from, to, err := parseUsageRange(values)
@@ -404,18 +448,19 @@ func (s *server) handleRequestBody(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-// bodyCapture 保存截断后的正文与原始字节数
+// bodyCapture 并发记录单向正文的前 requestBodyLimit 字节与原始总字节数
+// mu 保护 data 与 size；发生截断时 result 会裁去末尾不完整的 UTF-8 序列
 type bodyCapture struct {
 	mu   sync.Mutex
-	data []byte
+	data strings.Builder
 	size int64
 }
 
 func (capture *bodyCapture) add(data []byte) {
 	capture.mu.Lock()
 	capture.size += int64(len(data))
-	if room := requestBodyLimit - len(capture.data); room > 0 {
-		capture.data = append(capture.data, data[:min(room, len(data))]...)
+	if room := requestBodyLimit - capture.data.Len(); room > 0 {
+		capture.data.Write(data[:min(room, len(data))])
 	}
 	capture.mu.Unlock()
 }
@@ -423,10 +468,28 @@ func (capture *bodyCapture) add(data []byte) {
 func (capture *bodyCapture) result() (string, int64) {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
-	return string(capture.data), capture.size
+	text := capture.data.String()
+	if capture.size > int64(len(text)) {
+		text = trimIncompleteUTF8(text)
+	}
+	return text, capture.size
 }
 
-// captureReader 在读取请求正文时复制前缀
+// trimIncompleteUTF8 截断字节前缀时去掉末尾不完整的 UTF-8 多字节序列，不产生 U+FFFD
+func trimIncompleteUTF8(text string) string {
+	end := len(text)
+	for cut := 1; cut < utf8.UTFMax && cut <= end; cut++ {
+		start := end - cut
+		if utf8.RuneStart(text[start]) {
+			if utf8.FullRuneInString(text[start:end]) {
+				return text
+			}
+			return text[:start]
+		}
+	}
+	return text
+}
+
 type captureReader struct {
 	io.ReadCloser
 	capture *bodyCapture
@@ -438,7 +501,6 @@ func (reader *captureReader) Read(data []byte) (int, error) {
 	return count, err
 }
 
-// captureWriter 在写出响应正文时复制前缀
 type captureWriter struct {
 	http.ResponseWriter
 	capture *bodyCapture
@@ -458,7 +520,7 @@ func (writer *captureWriter) setError(message string) {
 	setAccessLogResponseError(writer.ResponseWriter, message)
 }
 
-// requestBodyMiddleware 在正文记录开启时按请求日志 ID 保存 POST 请求与响应的截断正文
+// requestBodyMiddleware 在正文记录开启时捕获 POST 请求与响应的截断正文并写入账本；须位于 requestLoggingMiddleware 之内
 func requestBodyMiddleware(ledger RequestLedger, next http.Handler) http.Handler {
 	if ledger == nil {
 		return next
@@ -469,6 +531,7 @@ func requestBodyMiddleware(ledger RequestLedger, next http.Handler) http.Handler
 			return
 		}
 		request, response := &bodyCapture{}, &bodyCapture{}
+		request.data.Grow(int(min(max(r.ContentLength, 0), requestBodyLimit)))
 		r.Body = &captureReader{ReadCloser: r.Body, capture: request}
 		next.ServeHTTP(&captureWriter{ResponseWriter: w, capture: response}, r)
 		body := RequestBody{ID: r.Context().Value(accessLogContextKey{}).(*accessLogMetadata).id(), Time: time.Now().UTC()}

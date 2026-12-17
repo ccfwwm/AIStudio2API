@@ -10,15 +10,12 @@ const emit = defineEmits<{ logout: [] }>()
 const { t } = useI18n()
 const { status, serviceState, startPending, stopPending, startService, stopService } = useConsole()
 const version = computed(() => status.value?.version || '—')
-// stateLabel 是生成服务状态在当前语言下的文案
 const stateLabel = computed(() => t(`state.${serviceState.value}`))
 // serviceStates 是标题栏徽标可能显示的服务状态，各状态文案叠放在同一格，徽标宽度取最长的一项
-const serviceStates = ['running', 'launching', 'stopped', 'unavailable'] as const
+const serviceStates = ['running', 'launching', 'stopping', 'stopped', 'unavailable'] as const
 // avatarPalette 是 Google 账户默认头像的底色
 const avatarPalette = ['#1a73e8', '#e8710a', '#188038', '#d93025', '#9334e6', '#e52592', '#12b5cb']
-// name 是账户按钮与面板显示的名称，管理登录关闭时为产品名
 const name = computed(() => props.adminUsername || 'AIStudio2API')
-// avatar 是按名称首字母生成的头像文字与底色
 const avatar = computed(() => ({
   letter: name.value.charAt(0).toUpperCase(),
   color: avatarPalette[name.value.charCodeAt(0) % avatarPalette.length],
@@ -33,21 +30,33 @@ const avatar = computed(() => ({
       class="account-switcher-button ms-button-primary"
       :aria-label="`${t('app.status')}: ${stateLabel}`"
     >
-      <span class="avatar" :style="{ backgroundColor: avatar.color }" aria-hidden="true">{{
-        avatar.letter
-      }}</span>
-      <span class="account-switcher-text">{{ name }}</span>
-      <span class="navbar-badge"
-        ><span class="status-dot" :class="serviceState"></span
-        ><span class="badge-labels"
-          ><span
-            v-for="state in serviceStates"
-            :key="state"
-            :class="{ inactive: state !== serviceState }"
-            >{{ t(`state.${state}`) }}</span
-          ></span
-        ></span
+      <span
+        v-if="adminUsername"
+        class="avatar"
+        :style="{ backgroundColor: avatar.color }"
+        aria-hidden="true"
+        >{{ avatar.letter }}</span
       >
+      <img v-else src="/favicon.svg" alt="" class="avatar-icon" aria-hidden="true" />
+      <span class="account-switcher-labels">
+        <span
+          v-if="adminUsername"
+          v-tooltip.overflow="adminUsername"
+          class="account-switcher-text"
+          >{{ adminUsername }}</span
+        >
+        <span class="navbar-badge"
+          ><span class="status-dot" :class="serviceState"></span
+          ><span class="badge-labels"
+            ><span
+              v-for="state in serviceStates"
+              :key="state"
+              :class="{ inactive: state !== serviceState }"
+              >{{ t(`state.${state}`) }}</span
+            ></span
+          ></span
+        >
+      </span>
     </PopoverTrigger>
     <PopoverPortal>
       <PopoverContent side="top" align="start" :side-offset="8" class="account-panel">
@@ -63,11 +72,13 @@ const avatar = computed(() => ({
         </div>
         <div class="panel-header">
           <span
+            v-if="adminUsername"
             class="avatar large"
             :style="{ backgroundColor: avatar.color }"
             aria-hidden="true"
             >{{ avatar.letter }}</span
           >
+          <img v-else src="/favicon.svg" alt="" class="avatar-icon large" aria-hidden="true" />
           <div class="panel-title">
             <div class="panel-name">{{ name }}</div>
             <div class="panel-detail">{{ version }} · {{ stateLabel }}</div>
@@ -89,10 +100,10 @@ const avatar = computed(() => ({
           type="button"
           ms-button
           class="ms-button-as ms-button-large ms-button-primary"
-          :disabled="stopPending"
+          :disabled="stopPending || serviceState === 'stopping'"
           @click="stopService"
         >
-          <UiIcon v-if="stopPending" name="spinner" :size="18" />
+          <UiIcon v-if="stopPending || serviceState === 'stopping'" name="spinner" :size="18" />
           {{ t('app.stop') }}
         </button>
         <button
@@ -128,9 +139,19 @@ const avatar = computed(() => ({
   background-color: var(--color-v3-hover);
 }
 
+.account-switcher-labels {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
 .account-switcher-text {
   display: block;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   color: var(--color-v3-text-var);
   font-size: 12px;
@@ -149,6 +170,7 @@ const avatar = computed(() => ({
   padding: 4px 8px;
   border-radius: 8px;
   background-color: var(--color-v3-button-container);
+  color: var(--color-v3-text);
   font-size: 12px;
   font-weight: 400;
   line-height: 18px;
@@ -187,6 +209,17 @@ const avatar = computed(() => ({
   font-size: 18px;
 }
 
+.avatar-icon {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+}
+
+.avatar-icon.large {
+  width: 40px;
+  height: 40px;
+}
+
 .status-dot {
   flex-shrink: 0;
   width: 6px;
@@ -199,7 +232,8 @@ const avatar = computed(() => ({
   background-color: var(--color-v3-accent-4);
 }
 
-.status-dot.launching {
+.status-dot.launching,
+.status-dot.stopping {
   background-color: var(--color-v3-accent-1);
   animation: status-pulse 1.2s ease-in-out infinite;
 }

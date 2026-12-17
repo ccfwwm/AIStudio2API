@@ -46,7 +46,6 @@ type geminiVideoImageInput struct {
 	FileDataSnake   *geminiVideoFileData   `json:"file_data"`
 }
 
-// geminiVideoReferenceImage 是视频参考图
 type geminiVideoReferenceImage struct {
 	Image *geminiVideoImageInput `json:"image"`
 }
@@ -70,6 +69,8 @@ type openAIVideoRequest struct {
 	Seconds        string `json:"seconds"`
 	Size           string `json:"size"`
 	InputReference string `json:"input_reference"`
+	// Share 覆盖设置里是否分享结果视频
+	Share *bool `json:"share"`
 }
 
 func (s *server) handleGeminiVideoCreate(w http.ResponseWriter, r *http.Request, model string) {
@@ -88,10 +89,16 @@ func (s *server) handleGeminiVideoCreate(w http.ResponseWriter, r *http.Request,
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	share, err := uploadShare(r.URL.Query().Get("share"))
+	if err != nil {
+		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return
+	}
 	ids := make([]string, 0, count*len(videoRequests))
 create:
 	for _, videoRequest := range videoRequests {
 		videoRequest = normalizeVideoDefaults(videoRequest)
+		videoRequest.Share = share
 		for range count {
 			operation, createErr := service.GenerateVideo(r.Context(), videoRequest)
 			if createErr != nil {
@@ -263,17 +270,19 @@ func (s *server) handleGeminiVideoOperation(w http.ResponseWriter, r *http.Reque
 		failure = cmp.Or(failure, operation.Failure)
 		missing = cmp.Or(missing, operation.Missing)
 		if operation.Done && operation.File != nil {
-			samples = append(samples, map[string]any{"video": map[string]any{
-				"uri": geminiVideoURI(r, operation.File.ID), "mimeType": "video/mp4",
-			}})
+			video := map[string]any{"uri": geminiVideoURI(r, operation.File.ID), "mimeType": "video/mp4"}
+			if operation.Shared {
+				video["driveLink"] = aistudio.DriveFileLink(operation.File.ID)
+			}
+			samples = append(samples, map[string]any{"video": video})
 		}
 	}
 	response := map[string]any{"name": "operations/" + operationID, "done": done}
 	if done && failure != nil {
 		status := geminiErrorStatus(failure)
-		response["error"] = map[string]any{"code": rpcCodes[status], "message": failure.Error(), "status": status}
+		response["error"] = map[string]any{"code": rpcCodes[status], "message": publicReason(failure), "status": status}
 	} else if done && missing != "" {
-		response["error"] = map[string]any{"code": rpcCodes["NOT_FOUND"], "message": missing, "status": "NOT_FOUND"}
+		response["error"] = map[string]any{"code": rpcCodes["NOT_FOUND"], "message": publicText(missing), "status": "NOT_FOUND"}
 	} else if done {
 		response["response"] = map[string]any{
 			"@type":                 "type.googleapis.com/google.ai.generativelanguage.v1beta.PredictLongRunningResponse",
@@ -348,6 +357,9 @@ func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.Vid
 		request.Prompt = r.FormValue("prompt")
 		request.Seconds = r.FormValue("seconds")
 		request.Size = r.FormValue("size")
+		if request.Share, err = uploadShare(r.FormValue("share")); err != nil {
+			return request, nil, err
+		}
 		file, header, err := r.FormFile("input_reference")
 		if err == nil {
 			defer file.Close()
@@ -391,7 +403,7 @@ func (request openAIVideoRequest) toVideoRequest(image *aistudio.VideoImage) (ai
 	}
 	return aistudio.VideoRequest{
 		Model: request.Model, Prompt: request.Prompt, DurationSeconds: duration,
-		AspectRatio: aspectRatio, Resolution: resolution, StartImage: image,
+		AspectRatio: aspectRatio, Resolution: resolution, StartImage: image, Share: request.Share,
 	}, nil
 }
 
@@ -477,7 +489,6 @@ func (s *server) handleOpenAIVideoDelete(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, officialOrder("openai", map[string]any{"id": operationID, "object": "video.deleted", "deleted": true}))
 }
 
-// writeOpenAIVideoError 写入视频接口错误，视频任务不存在时返回 404
 func writeOpenAIVideoError(w http.ResponseWriter, r *http.Request, err error) {
 	if !shouldWriteRequestError(r, err) {
 		return
@@ -516,10 +527,13 @@ func openAIVideoObject(operation aistudio.VideoOperation) map[string]any {
 		object["expires_at"] = operation.ExpiresAt
 	}
 	if operation.Missing != "" {
-		object["error"] = map[string]any{"code": "video_not_found", "message": operation.Missing}
+		object["error"] = map[string]any{"code": "video_not_found", "message": publicText(operation.Missing)}
 	}
 	if operation.Failure != nil {
-		object["error"] = map[string]any{"code": "video_generation_failed", "message": operation.Failure.Error()}
+		object["error"] = map[string]any{"code": "video_generation_failed", "message": publicReason(operation.Failure)}
+	}
+	if operation.Shared && operation.File != nil {
+		object["drive_link"] = aistudio.DriveFileLink(operation.File.ID)
 	}
 	return object
 }
@@ -565,7 +579,6 @@ func cleanOperationID(value string) string {
 	return strings.TrimPrefix(strings.TrimSpace(value), "operations/")
 }
 
-// geminiVideoURI 返回视频结果的 Files API 下载地址
 func geminiVideoURI(r *http.Request, driveID string) string {
 	return requestOrigin(r) + "/v1beta/files/" + geminiFileID(driveID) + ":download?alt=media"
 }

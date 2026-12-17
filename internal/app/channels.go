@@ -1,13 +1,13 @@
 package app
 
 import (
-	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-// upstreamChannels 把配置中的通道名称转换为调度池通道
 func upstreamChannels(names []string) []aistudio.Channel {
 	channels := make([]aistudio.Channel, 0, len(names))
 	for _, name := range names {
@@ -16,7 +16,7 @@ func upstreamChannels(names []string) []aistudio.Channel {
 	return channels
 }
 
-// modelChannels 把 MODEL_CHANNELS 转成模型到通道的映射，配置已在保存与启动时校验
+// modelChannels 解析 MODEL_CHANNELS；配置已在启动与保存时校验，此处忽略解析错误
 func modelChannels(value string) map[string]aistudio.Channel {
 	parsed, _ := config.ParseModelChannels(value)
 	channels := make(map[string]aistudio.Channel, len(parsed))
@@ -26,14 +26,18 @@ func modelChannels(value string) map[string]aistudio.Channel {
 	return channels
 }
 
-// apiKeyAccounts 解析 API_KEY_ACCOUNTS 为各 API key 可用的账户 ID；active 是管理服务启动时的配置，已从 keys 中移除而管理服务仍接受的 key 沿用 active 中的绑定
-func apiKeyAccounts(keys, bindings string, active config.Config) map[string][]string {
+// modelAccounts 解析 MODEL_ACCOUNTS；配置已在启动与保存时校验，此处忽略解析错误
+func modelAccounts(value string) map[string][]string {
+	accounts, _ := config.ParseModelAccounts(value)
+	return accounts
+}
+
+func accountOrder(value string) []string {
+	return strings.FieldsFunc(value, func(char rune) bool { return char == ',' || unicode.IsSpace(char) })
+}
+
+// apiKeyAccounts 解析 API_KEY_ACCOUNTS；配置已在启动与保存时校验，此处忽略解析错误
+func apiKeyAccounts(keys, bindings string) map[string][]string {
 	accounts, _ := config.ParseAPIKeyAccounts(bindings, keys)
-	previous, _ := config.ParseAPIKeyAccounts(active.APIKeyAccounts, active.ProxyAPIKey)
-	for key, ids := range previous {
-		if !slices.Contains(config.APIKeys(keys), key) {
-			accounts[key] = ids
-		}
-	}
 	return accounts
 }

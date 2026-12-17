@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 
 // ScrollbarItem 是轮次导航中的一个点：id 为该组第一个用户轮次，label 为提示文字
@@ -26,29 +26,55 @@ const atTop = ref(true)
 const atBottom = ref(false)
 let grab = 0
 let resize: ResizeObserver | undefined
+let trackResize: ResizeObserver | undefined
+// cachedButtons 与 cachedCenters 缓存导航点按钮和相对轨道顶部的中心纵坐标，避免滚动与流式输出时重复查询与测量
+let cachedButtons: HTMLButtonElement[] | null = null
+let cachedCenters: number[] | null = null
+let cachedRailHeight = -1
 
-// buttons 按显示顺序返回导航点按钮
-function buttons(): HTMLButtonElement[] {
-  return [
-    ...(host.value?.querySelectorAll<HTMLButtonElement>('.items-scrollbar-item button') ?? []),
-  ]
+function invalidateRail(): void {
+  cachedButtons = null
+  cachedCenters = null
+  cachedRailHeight = -1
 }
 
-// turnElement 返回导航点对应的轮次元素
+function buttons(): HTMLButtonElement[] {
+  if (cachedButtons !== null) return cachedButtons
+  cachedButtons = [
+    ...(host.value?.querySelectorAll<HTMLButtonElement>('.items-scrollbar-item button') ?? []),
+  ]
+  return cachedButtons
+}
+
+function ensureCenters(rail: HTMLElement): number[] {
+  const height = rail.clientHeight
+  if (
+    cachedCenters !== null &&
+    cachedRailHeight === height &&
+    cachedCenters.length === props.items.length
+  )
+    return cachedCenters
+  const list = buttons()
+  const railTop = rail.getBoundingClientRect().top
+  cachedCenters = list.map((button) => {
+    const box = button.getBoundingClientRect()
+    return box.top + box.height / 2 - railTop
+  })
+  cachedRailHeight = height
+  return cachedCenters
+}
+
 function turnElement(id: string): HTMLElement | null {
   return document.getElementById(`turn-${id}`)
 }
 
-// center 返回导航点圆心相对轨道顶部的位置
 function center(index: number): number | undefined {
-  const button = buttons()[index]
   const rail = track.value
-  if (button === undefined || rail === undefined) return undefined
-  const box = button.getBoundingClientRect()
-  return box.top + box.height / 2 - rail.getBoundingClientRect().top
+  if (rail === undefined) return undefined
+  return ensureCenters(rail)[index]
 }
 
-// updateActive 与官网一致：顶部时为第一项、底部时为最后一项，否则为视口内顶边最靠上的轮次，视口内没有时取视口上方最近的一项
+// updateActive 选中视口内最靠上的轮次，若均在视口上方则取最接近视口顶部的轮次
 function updateActive(): void {
   const scroller = props.scroller
   const items = props.items
@@ -63,21 +89,22 @@ function updateActive(): void {
     const view = scroller.getBoundingClientRect()
     let best: string | null = null
     let above: string | null = null
-    let offset = Infinity
     for (const item of items) {
       const rect = turnElement(item.id)?.getBoundingClientRect()
       if (rect === undefined) continue
-      if (rect.bottom <= view.top) above = item.id
-      if (rect.top < view.bottom && rect.bottom > view.top && rect.top - view.top < offset) {
-        offset = rect.top - view.top
-        best = item.id
+      if (rect.top >= view.bottom) break
+      if (rect.bottom <= view.top) {
+        above = item.id
+        continue
       }
+      best = item.id
+      break
     }
     active.value = best ?? above
   }
 }
 
-// updateHandle 按视口占比计算滑块高度，滑块停在当前轮次的点上，没有当前项时按滚动比例放置
+// updateHandle 按视口占比计算滑块高度（最低 80px、变动 <2px 忽略），并沿轨道对齐当前激活点
 function updateHandle(): void {
   const scroller = props.scroller
   const rail = track.value
@@ -91,9 +118,11 @@ function updateHandle(): void {
     return
   }
   const count = props.items.length
-  const first = center(0)
-  const last = center(count - 1)
-  if (count === 0 || first === undefined || last === undefined) return
+  if (count === 0) return
+  const centers = ensureCenters(rail)
+  const first = centers[0]
+  const last = centers[count - 1]
+  if (first === undefined || last === undefined) return
   const max = scroller.scrollHeight - scroller.clientHeight
   const ratio = max > 0 ? scroller.scrollTop / max : 0
   if (count === 1) {
@@ -101,58 +130,104 @@ function updateHandle(): void {
       Math.max((scroller.clientHeight / scroller.scrollHeight) * rail.clientHeight, 80),
       rail.clientHeight,
     )
-    handleHeight.value = height
+    if (handleHeight.value === 0 || Math.abs(height - handleHeight.value) >= 2)
+      handleHeight.value = height
     if (dragging.value || jumping.value) return
-    const room = rail.clientHeight - height
+    const room = rail.clientHeight - handleHeight.value
     handleTop.value = room > first ? Math.max(first, first + ratio * (room - first)) : first
     return
   }
   const span = last - first
   const height = Math.max((scroller.clientHeight / scroller.scrollHeight) * span, 80)
-  handleHeight.value = height
+  if (handleHeight.value === 0 || Math.abs(height - handleHeight.value) >= 2)
+    handleHeight.value = height
   if (dragging.value || jumping.value) return
-  const range = span - height
+  const currentHeight = handleHeight.value
+  const range = span - currentHeight
   const index = props.items.findIndex((item) => item.id === active.value)
-  const anchor = index < 0 ? undefined : center(index)
+  const anchor = index < 0 ? undefined : centers[index]
   const snapped =
     anchor === undefined
       ? first + ratio * range
       : index === 0
         ? anchor
         : index === count - 1
-          ? anchor - height
-          : anchor - height / 2
+          ? anchor - currentHeight
+          : anchor - currentHeight / 2
   handleTop.value = Math.max(first, Math.min(snapped, first + range))
 }
 
-// update 刷新当前项、滑块与上下渐隐
+// refreshFades 更新轨道容器顶部与底部的渐隐状态
+function refreshFades(element: HTMLElement): void {
+  const isScrollable = element.scrollHeight > element.clientHeight
+  atTop.value = !isScrollable || element.scrollTop === 0
+  atBottom.value =
+    !isScrollable || element.scrollHeight - element.scrollTop - element.clientHeight < 1
+}
+
+// syncHostScroll 滚动导航容器，使当前滑块保持在上下 60px 渐隐遮罩之外的可见区内
+function syncHostScroll(force = false): void {
+  const element = host.value
+  if (element === undefined || dragging.value || handleHeight.value <= 0) return
+  if (element.scrollHeight <= element.clientHeight) return
+  if (!force && element.matches(':focus-within')) return
+  if (!force && element.matches(':hover') && !props.scrolling) return
+  const viewTop = element.scrollTop
+  const viewHeight = element.clientHeight
+  const maxHost = element.scrollHeight - viewHeight
+  const margin = Math.max(0, Math.min(60, (viewHeight - handleHeight.value) / 2))
+  const handleBottom = handleTop.value + handleHeight.value
+  if (handleTop.value <= margin) element.scrollTop = 0
+  else if (handleBottom >= element.scrollHeight - margin) element.scrollTop = maxHost
+  else if (handleTop.value < viewTop + margin)
+    element.scrollTop = Math.max(0, handleTop.value - margin)
+  else if (handleBottom > viewTop + viewHeight - margin)
+    element.scrollTop = Math.min(maxHost, handleBottom - (viewHeight - margin))
+}
+
+// update 刷新当前轮次、滑块位置与轨道边缘渐隐
 function update(): void {
   updateActive()
   updateHandle()
-  const element = host.value
-  if (element === undefined) return
-  const scrollable = element.scrollHeight > element.clientHeight
-  atTop.value = !scrollable || element.scrollTop === 0
-  atBottom.value =
-    !scrollable || element.scrollHeight - element.scrollTop - element.clientHeight < 1
+  if (host.value !== undefined) refreshFades(host.value)
 }
 
-// jump 滚动到导航点对应的轮次：第一项到顶部，最后一项到底部，其余把轮次顶边对齐视口
+// sync 刷新当前轮次、滑块位置、轨道自身滚动与边缘渐隐
+function sync(force = false): void {
+  updateActive()
+  updateHandle()
+  syncHostScroll(force)
+  if (host.value !== undefined) refreshFades(host.value)
+}
+
+// jump 平滑滚到对应轮次；已在目标位置（偏差 <1px）时不置 jumping，避免收不到 scrollend 而卡锁
 function jump(id: string): void {
   const scroller = props.scroller
   const element = turnElement(id)
   if (scroller === undefined || element === null) return
   const index = props.items.findIndex((item) => item.id === id)
+  const maxScroll = scroller.scrollHeight - scroller.clientHeight
+  const delta = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+  const clampedDelta =
+    delta > 0
+      ? Math.min(delta, Math.max(0, maxScroll - scroller.scrollTop))
+      : Math.max(delta, -scroller.scrollTop)
+  const atTarget =
+    (index === 0 && scroller.scrollTop <= 0) ||
+    (index === props.items.length - 1 && maxScroll - scroller.scrollTop < 1) ||
+    (index > 0 && index < props.items.length - 1 && Math.abs(clampedDelta) < 1)
   active.value = id
-  jumping.value = true
-  scroller.addEventListener(
-    'scrollend',
-    () => {
-      jumping.value = false
-      update()
-    },
-    { once: true },
-  )
+  if (!atTarget) {
+    jumping.value = true
+    scroller.addEventListener(
+      'scrollend',
+      () => {
+        jumping.value = false
+        update()
+      },
+      { once: true },
+    )
+  }
   if (index === 0) scroller.scrollTo({ top: 0, behavior: 'smooth' })
   else if (index === props.items.length - 1)
     scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' })
@@ -169,15 +244,16 @@ function jump(id: string): void {
   scroller.focus({ preventScroll: true })
 }
 
-// drag 把指针位置换算为对话滚动位置：第一个点到最后一个点之间对应整个滚动范围
+// drag 将指针纵坐标在首末导航点（单点时为轨道底）之间的比例映射到对话滚动范围
 function drag(clientY: number): void {
   const scroller = props.scroller
   const rail = track.value
   if (scroller === undefined || rail === undefined) return
-  const first = center(0)
-  const last = center(props.items.length - 1)
-  if (first === undefined || last === undefined) return
+  const centers = ensureCenters(rail)
   const top = rail.getBoundingClientRect().top
+  const first = centers[0]
+  const last = centers[props.items.length - 1]
+  if (first === undefined || last === undefined) return
   const end =
     props.items.length === 1 ? rail.clientHeight - handleHeight.value : last - handleHeight.value
   const position = Math.max(first, Math.min(clientY - top - grab, end))
@@ -188,7 +264,6 @@ function drag(clientY: number): void {
   updateActive()
 }
 
-// startDrag 按下滑块开始拖动
 function startDrag(event: MouseEvent | TouchEvent): void {
   if (event instanceof MouseEvent && event.button !== 0) return
   event.preventDefault()
@@ -198,21 +273,18 @@ function startDrag(event: MouseEvent | TouchEvent): void {
   document.body.style.cursor = 'grabbing'
 }
 
-// onPointerMove 拖动滑块时跟随指针
 function onPointerMove(event: MouseEvent | TouchEvent): void {
   if (!dragging.value) return
   event.preventDefault()
   drag(event instanceof MouseEvent ? event.clientY : event.touches[0]!.clientY)
 }
 
-// stopDrag 松开指针结束拖动
 function stopDrag(): void {
   if (!dragging.value) return
   dragging.value = false
   document.body.style.cursor = ''
 }
 
-// focusItem 聚焦一个导航点，并让它留在导航可见区域内
 function focusItem(index: number): void {
   const button = buttons()[index]
   const element = host.value
@@ -224,7 +296,6 @@ function focusItem(index: number): void {
   else if (rect.bottom > box.bottom - 60) element.scrollTop += rect.bottom - (box.bottom - 60)
 }
 
-// focusActive 聚焦当前轮次的导航点
 function focusActive(): void {
   update()
   const index = Math.max(
@@ -234,7 +305,6 @@ function focusActive(): void {
   focusItem(index)
 }
 
-// onKeydown 方向键在导航点之间移动，回车或空格跳转，Esc 回到对话
 function onKeydown(event: KeyboardEvent): void {
   const index = buttons().indexOf(document.activeElement as HTMLButtonElement)
   if (event.key === 'Escape') {
@@ -254,16 +324,18 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-// onFocusIn 焦点进入导航本身时转到当前轮次的点
 function onFocusIn(event: FocusEvent): void {
   if (event.target === host.value) focusActive()
 }
 
 let frame = 0
-// schedule 在下一帧合并刷新
+// schedule 将高频滚动与内容尺寸回调合并到同一动画帧执行
 function schedule(): void {
-  cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(update)
+  if (frame !== 0) return
+  frame = requestAnimationFrame(() => {
+    frame = 0
+    sync()
+  })
 }
 
 watch(
@@ -282,20 +354,41 @@ watch(
 )
 watch(
   () => props.items.map((item) => item.id).join(),
-  () => void nextTick(schedule),
+  () => {
+    invalidateRail()
+    void nextTick(schedule)
+  },
 )
 
 onMounted(() => {
+  cancelAnimationFrame(frame)
+  frame = 0
+  invalidateRail()
+  if (track.value !== undefined) {
+    trackResize = new ResizeObserver(() => {
+      invalidateRail()
+      schedule()
+    })
+    trackResize.observe(track.value)
+  }
+  sync(true)
   document.addEventListener('mousemove', onPointerMove)
   document.addEventListener('touchmove', onPointerMove, { passive: false })
   document.addEventListener('mouseup', stopDrag)
   document.addEventListener('touchend', stopDrag)
 })
 
+onActivated(() => {
+  invalidateRail()
+  if (host.value) sync(true)
+})
+
 onUnmounted(() => {
   props.scroller?.removeEventListener('scroll', schedule)
   resize?.disconnect()
+  trackResize?.disconnect()
   cancelAnimationFrame(frame)
+  frame = 0
   document.removeEventListener('mousemove', onPointerMove)
   document.removeEventListener('touchmove', onPointerMove)
   document.removeEventListener('mouseup', stopDrag)
@@ -330,9 +423,10 @@ defineExpose({ focusActive })
     <div ref="track" class="scrollbar-track">
       <div class="scrollbar-line"></div>
       <div
+        v-show="handleHeight > 0"
         ref="handle"
         class="scrollbar-handle"
-        :style="{ top: `${handleTop}px`, height: `${handleHeight}px` }"
+        :style="{ transform: `translate3d(-50%, ${handleTop}px, 0)`, height: `${handleHeight}px` }"
         @mousedown="startDrag"
         @touchstart="startDrag"
       ></div>
@@ -446,6 +540,7 @@ defineExpose({ focusActive })
 .scrollbar-handle {
   position: absolute;
   z-index: 1;
+  top: 0;
   left: 50%;
   width: 8px;
   min-height: 80px;
@@ -455,7 +550,7 @@ defineExpose({ focusActive })
   transform: translateX(-50%);
   transition:
     background-color 0.2s ease-in-out,
-    top 0.6s ease-in-out;
+    transform 0.6s ease-in-out;
 }
 
 .scrollbar-handle:hover {
@@ -504,7 +599,10 @@ defineExpose({ focusActive })
   border-radius: 9999px;
   background-color: var(--color-v3-text-disable);
   transform: translate(-50%, -50%);
-  transition: all 0.2s ease-in-out;
+  transition:
+    transform 0.2s ease-in-out,
+    background-color 0.2s ease-in-out,
+    box-shadow 0.2s ease-in-out;
 }
 
 .items-scrollbar-item button:hover:not(.ms-button-active):not(:focus-visible) .items-scrollbar-dot {

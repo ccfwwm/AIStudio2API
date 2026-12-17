@@ -8,7 +8,8 @@ import (
 	"strings"
 )
 
-// EncodeBuildCountTokensRequest 编码 countTokens 的 Gemini API 路径与请求体，内容、系统指令、工具与媒体分辨率放在 generateContentRequest
+// EncodeBuildCountTokensRequest 按 docs/build.md「countTokens」编码 countTokens 路径与请求体
+// 内容、系统指令、工具与媒体分辨率封装在 generateContentRequest 中
 func EncodeBuildCountTokensRequest(request TokenCountRequest) (string, []byte, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	contents, err := encodeBuildContents(request.Contents)
@@ -76,11 +77,12 @@ func (c *Client) buildCountTokens(ctx context.Context, accountID string, request
 	if err != nil {
 		return TokenCount{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	proxy, err := EncodeBuildProxyRequest(path, body, true)
+	proxy, proofAt, err := EncodeBuildProxyRequest(path, body, true)
 	if err != nil {
 		return TokenCount{}, fmt.Errorf("编码 Build 代理请求: %w", err)
 	}
 	rpc := newRPCRequest(buildProxyUnaryMethod, accountID, "", proxy, false)
+	rpc.ProofAt = proofAt
 	c.applyBenefitTier(rpc.Method, accountID, rpc.Header)
 	selection := AccountSelection{
 		ModelID: request.Model, ModelAccessScope: ModelAccessKey("count-tokens", request.Model), Method: "countTokens", AccountID: accountID, Channel: ChannelBuild,

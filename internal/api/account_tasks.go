@@ -13,7 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
 )
 
-// AccountTask 是在服务端运行的添加或重新登录账户任务，管理页关闭或刷新后继续运行，结束后保留到用户关闭
+// AccountTask 是服务端异步运行的账户任务（登录、重新登录、验证、刷新或导入），管理页关闭后继续运行，结束后保留到手动关闭
 type AccountTask struct {
 	ID        string            `json:"id"`
 	Kind      string            `json:"kind"`
@@ -23,15 +23,63 @@ type AccountTask struct {
 	StartedAt time.Time         `json:"started_at"`
 }
 
-// AccountTaskItem 是任务中的一个账户，Label 为邮箱，浏览器登录完成前为空
+// AccountTaskItem 是任务中的单个账户条目
+// Label 为账户标识或邮箱，新建登录完成前为空；Step 为处理中的当前步骤（TaskStep*）
 type AccountTaskItem struct {
 	Label string `json:"label"`
 	State string `json:"state"`
+	Step  string `json:"step,omitempty"`
 	Code  string `json:"code,omitempty"`
 	Error string `json:"error,omitempty"`
+	// Note 是进行中的条目最近一次核对没有成功的原因，核对成功或条目结束时清空
+	Note string `json:"note,omitempty"`
 }
 
-// chromeImportRequest 是从本机 Chrome 导入的账号与共用的账户环境
+// 账户任务中一个账户的步骤：等待在浏览器中登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待在验证页完成验证
+const (
+	TaskStepLogin     = "login"
+	TaskStepReading   = "reading"
+	TaskStepChecking  = "checking"
+	TaskStepSaving    = "saving"
+	TaskStepVerifying = "verifying"
+	TaskStepVerify    = "verify"
+)
+
+type taskStepContextKey struct{}
+
+type taskLabelContextKey struct{}
+
+type taskLabelReportContextKey struct{}
+
+type taskNoteContextKey struct{}
+
+// TaskLabel 返回 ctx 所属账户任务当前处理的账户标签，未关联任务时返回空串
+func TaskLabel(ctx context.Context) string {
+	label, _ := ctx.Value(taskLabelContextKey{}).(string)
+	return label
+}
+
+// ReportTaskStep 更新 ctx 所属账户任务中当前账户的步骤
+func ReportTaskStep(ctx context.Context, step string) {
+	if report, ok := ctx.Value(taskStepContextKey{}).(func(string)); ok {
+		report(step)
+	}
+}
+
+// ReportTaskNote 更新 ctx 所属账户任务中当前账户最近一次核对没有成功的原因，空串表示清除
+func ReportTaskNote(ctx context.Context, note string) {
+	if report, ok := ctx.Value(taskNoteContextKey{}).(func(string)); ok {
+		report(note)
+	}
+}
+
+// ReportTaskLabel 更新 ctx 所属账户任务中当前账户的标签
+func ReportTaskLabel(ctx context.Context, label string) {
+	if report, ok := ctx.Value(taskLabelReportContextKey{}).(func(string)); ok {
+		report(label)
+	}
+}
+
 type chromeImportRequest struct {
 	Accounts []struct {
 		ID    string `json:"id"`
@@ -42,7 +90,7 @@ type chromeImportRequest struct {
 	Timezone string `json:"timezone"`
 }
 
-// cookieImportItem 是 Cookie 导入中的一个账户：识别出的邮箱、Cookie 文本或浏览器调试地址与会话序号
+// cookieImportItem 表示单条 Cookie 导入项：Cookies 与 CDP 二选一，AuthUser 为浏览器多账号会话序号
 type cookieImportItem struct {
 	Email    string `json:"email"`
 	Cookies  string `json:"cookies"`
@@ -50,7 +98,7 @@ type cookieImportItem struct {
 	AuthUser int    `json:"auth_user"`
 }
 
-// cookieImportRequest 是一次导入的 Cookie 账户与共用的账户环境，语言与时区为空时调试浏览器账户沿用浏览器的设置
+// cookieImportRequest 为批量 Cookie 导入请求，Locale 与 Timezone 为空时按出口位置补全
 type cookieImportRequest struct {
 	Items    []cookieImportItem `json:"items"`
 	Proxy    string             `json:"proxy"`
@@ -58,23 +106,22 @@ type cookieImportRequest struct {
 	Timezone string             `json:"timezone"`
 }
 
-// accountTasks 保存账户任务，任务列表变化时推送给管理事件流
+// accountTasks 管理进行中与待关闭的账户任务，并在变更时推送快照给管理事件流
+// mu 保护 tasks、各条目的 task 状态与 subscribers 集合
 type accountTasks struct {
 	mu          sync.Mutex
 	tasks       []*accountTaskEntry
 	subscribers map[chan []AccountTask]struct{}
 }
 
-// accountTaskEntry 是登记中的任务与它的取消函数
 type accountTaskEntry struct {
 	task   AccountTask
 	cancel context.CancelFunc
 }
 
-// accountTaskUpdate 在锁内修改任务进度并推送任务列表，任务已被关闭时不修改
+// accountTaskUpdate 在持锁状态下更新任务进度并广播快照，任务已移除后忽略更新
 type accountTaskUpdate func(func(*AccountTask))
 
-// clone 返回不与登记中的任务共用账户列表的副本
 func (task AccountTask) clone() AccountTask {
 	task.Items = slices.Clone(task.Items)
 	return task
@@ -112,7 +159,6 @@ func (tasks *accountTasks) start(r *http.Request, task AccountTask, run func(con
 	return task
 }
 
-// list 按开始顺序返回全部任务
 func (tasks *accountTasks) list() []AccountTask {
 	tasks.mu.Lock()
 	defer tasks.mu.Unlock()
@@ -133,7 +179,7 @@ func (tasks *accountTasks) remove(id string) bool {
 	return true
 }
 
-// subscribe 返回任务列表的变化，先送出当前列表，读取不及时时只保留最新列表
+// subscribe 订阅任务列表快照，先送出当前列表并在读取滞后时丢旧留新，ctx 结束时自动退订
 func (tasks *accountTasks) subscribe(ctx context.Context) <-chan []AccountTask {
 	updates := make(chan []AccountTask, 1)
 	tasks.mu.Lock()
@@ -151,7 +197,6 @@ func (tasks *accountTasks) subscribe(ctx context.Context) <-chan []AccountTask {
 	return updates
 }
 
-// snapshotLocked 返回任务列表的副本
 func (tasks *accountTasks) snapshotLocked() []AccountTask {
 	list := make([]AccountTask, len(tasks.tasks))
 	for index, entry := range tasks.tasks {
@@ -160,7 +205,7 @@ func (tasks *accountTasks) snapshotLocked() []AccountTask {
 	return list
 }
 
-// publishLocked 把最新任务列表放入每个订阅，替换尚未读取的旧列表
+// publishLocked 在持锁状态下向所有订阅者广播最新快照，覆盖未读旧值
 func (tasks *accountTasks) publishLocked() {
 	list := tasks.snapshotLocked()
 	for updates := range tasks.subscribers {
@@ -172,33 +217,55 @@ func (tasks *accountTasks) publishLocked() {
 	}
 }
 
-// runAccountTaskItems 依次处理任务中的各个账户，单个账户失败时记录原因后继续下一个，任务被取消后停止
-func runAccountTaskItems(ctx context.Context, update accountTaskUpdate, count int, run func(int) (AdminAccount, error)) {
-	for index := 0; index < count && ctx.Err() == nil; index++ {
-		update(func(task *AccountTask) { task.Items[index].State = "running" })
-		account, err := run(index)
-		update(func(task *AccountTask) {
-			item := &task.Items[index]
-			if err != nil {
-				item.State, item.Code, item.Error = "failed", codeFromError(err, ""), err.Error()
+// runAccountTaskItems 并发执行任务中的各账户条目并独立回写结果
+// 传给 run 的 ctx 注入当前条目的标签、标签更新回调与步骤回调；ctx 取消后跳过尚未开始的条目
+func runAccountTaskItems(ctx context.Context, update accountTaskUpdate, count int, run func(context.Context, int) (AdminAccount, error)) {
+	var group sync.WaitGroup
+	for index := range count {
+		group.Go(func() {
+			if ctx.Err() != nil {
 				return
 			}
-			item.State, item.Label = "done", account.Label
+			var label string
+			update(func(task *AccountTask) {
+				task.Items[index].State = "running"
+				label = task.Items[index].Label
+			})
+			itemCtx := context.WithValue(ctx, taskLabelContextKey{}, label)
+			itemCtx = context.WithValue(itemCtx, taskLabelReportContextKey{}, func(nextLabel string) {
+				if nextLabel == "" {
+					return
+				}
+				update(func(task *AccountTask) { task.Items[index].Label = nextLabel })
+			})
+			itemCtx = context.WithValue(itemCtx, taskNoteContextKey{}, func(note string) {
+				update(func(task *AccountTask) { task.Items[index].Note = note })
+			})
+			account, err := run(context.WithValue(itemCtx, taskStepContextKey{}, func(step string) {
+				update(func(task *AccountTask) { task.Items[index].Step = step })
+			}), index)
+			update(func(task *AccountTask) {
+				item := &task.Items[index]
+				item.Step, item.Note = "", ""
+				if err != nil {
+					item.State, item.Code, item.Error = "failed", codeFromError(err, ""), err.Error()
+					return
+				}
+				item.State, item.Label = "done", account.Label
+			})
 		})
 	}
+	group.Wait()
 }
 
-// startAccountTask 登记并启动账户任务，返回 202 与任务
 func (s *server) startAccountTask(w http.ResponseWriter, r *http.Request, task AccountTask, run func(context.Context, accountTaskUpdate)) {
 	writeJSON(w, http.StatusAccepted, map[string]AccountTask{"task": s.accountTasks.start(r, task, run)})
 }
 
-// handleAccountTasks 返回账户任务
 func (s *server) handleAccountTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]AccountTask{"tasks": s.accountTasks.list()})
 }
 
-// handleDeleteAccountTask 取消进行中的账户任务或关闭已结束的任务
 func (s *server) handleDeleteAccountTask(w http.ResponseWriter, r *http.Request) {
 	if !s.accountTasks.remove(r.PathValue("id")) {
 		writeAdminError(w, http.StatusNotFound, "task_not_found", "Account task not found")
@@ -224,13 +291,12 @@ func (s *server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
 		defer release()
-		runAccountTaskItems(ctx, update, 1, func(int) (AdminAccount, error) {
+		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
 			return s.config.Admin.CreateAccount(ctx, input.AccountCreateInput, view)
 		})
 	})
 }
 
-// handleLoginAccount 在账户任务中打开浏览器重新登录账户
 func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		View string `json:"view"`
@@ -249,13 +315,79 @@ func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
 		defer release()
-		runAccountTaskItems(ctx, update, 1, func(int) (AdminAccount, error) {
+		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
 			return s.config.Admin.LoginAccount(ctx, id, view)
 		})
 	})
 }
 
-// handleImportChromeAccounts 在账户任务中逐个导入选中的本机 Chrome 账号
+// handleVerifyAccount 在账户任务中打开浏览器停在验证页供用户完成验证，验证后自动核对
+func (s *server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		View string `json:"view"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &input); err != nil {
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	id := r.PathValue("id")
+	view, release := s.loginView(r, input.View)
+	task := AccountTask{Kind: "verify", Items: []AccountTaskItem{{Label: id, State: "pending"}}}
+	if view != nil {
+		task.View = input.View
+	}
+	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
+		defer release()
+		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
+			return s.config.Admin.VerifyAccount(ctx, id, view)
+		})
+	})
+}
+
+const refreshTaskConcurrency = 4
+
+func (s *server) handleRefreshAccounts(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	task := AccountTask{Kind: "refresh", Items: make([]AccountTaskItem, len(input.IDs))}
+	next := make(chan int, len(input.IDs))
+	for index, id := range input.IDs {
+		task.Items[index] = AccountTaskItem{Label: id, State: "pending"}
+		next <- index
+	}
+	close(next)
+	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
+		var group sync.WaitGroup
+		for range min(refreshTaskConcurrency, len(input.IDs)) {
+			group.Go(func() {
+				for index := range next {
+					if ctx.Err() != nil {
+						return
+					}
+					update(func(task *AccountTask) { task.Items[index].State = "running" })
+					_, err := s.config.Admin.RefreshAccount(ctx, input.IDs[index])
+					update(func(task *AccountTask) {
+						item := &task.Items[index]
+						if err != nil {
+							item.State, item.Code, item.Error = "failed", codeFromError(err, ""), err.Error()
+							return
+						}
+						item.State = "done"
+					})
+				}
+			})
+		}
+		group.Wait()
+	})
+}
+
 func (s *server) handleImportChromeAccounts(w http.ResponseWriter, r *http.Request) {
 	var input chromeImportRequest
 	if err := decodeJSON(r, &input); err != nil {
@@ -267,7 +399,7 @@ func (s *server) handleImportChromeAccounts(w http.ResponseWriter, r *http.Reque
 		task.Items[index] = AccountTaskItem{Label: account.Email, State: "pending"}
 	}
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
-		runAccountTaskItems(ctx, update, len(input.Accounts), func(index int) (AdminAccount, error) {
+		runAccountTaskItems(ctx, update, len(input.Accounts), func(ctx context.Context, index int) (AdminAccount, error) {
 			accounts, err := s.config.Admin.ImportChromeAccounts(ctx, ChromeImportInput{
 				AccountIDs: []string{input.Accounts[index].ID},
 				Proxy:      input.Proxy, Locale: input.Locale, Timezone: input.Timezone,
@@ -280,7 +412,6 @@ func (s *server) handleImportChromeAccounts(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// handleImportCookieAccounts 在账户任务中逐个导入 Cookie 文本或调试浏览器中的账户
 func (s *server) handleImportCookieAccounts(w http.ResponseWriter, r *http.Request) {
 	var input cookieImportRequest
 	if err := decodeJSON(r, &input); err != nil {
@@ -295,26 +426,61 @@ func (s *server) handleImportCookieAccounts(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
-		runAccountTaskItems(ctx, update, len(input.Items), func(index int) (AdminAccount, error) {
-			return s.importCookieAccount(ctx, input.Items[index], input.Proxy, input.Locale, input.Timezone)
+		reads := newBrowserCookieCache(ctx)
+		runAccountTaskItems(ctx, update, len(input.Items), func(ctx context.Context, index int) (AdminAccount, error) {
+			return s.importCookieAccount(ctx, input.Items[index], input.Proxy, input.Locale, input.Timezone, reads.read)
 		})
 	})
 }
 
-// importCookieAccount 读取调试浏览器的 Cookie 或解析 Cookie 文本，导入第 auth_user 个会话登录的账户
-func (s *server) importCookieAccount(ctx context.Context, item cookieImportItem, proxy string, locale string, timezone string) (AdminAccount, error) {
+// browserCookieCache 在单次导入任务内按调试地址合并并缓存浏览器 Cookie 读取（singleflight）
+// mu 保护 entries；首个调用者使用 taskCtx 读取并在写入结果后关闭 done，其余调用者等待 done 变为可读
+type browserCookieCache struct {
+	taskCtx context.Context
+	mu      sync.Mutex
+	entries map[string]*browserCookieEntry
+}
+
+type browserCookieEntry struct {
+	done    chan struct{}
+	cookies string
+	err     error
+}
+
+func newBrowserCookieCache(taskCtx context.Context) *browserCookieCache {
+	return &browserCookieCache{taskCtx: taskCtx, entries: make(map[string]*browserCookieEntry)}
+}
+
+// read 读取并缓存 address 的浏览器 Cookie；底层读取绑定 taskCtx，ctx 取消仅中断当前调用者的等待
+func (cache *browserCookieCache) read(ctx context.Context, address string) (string, error) {
+	cache.mu.Lock()
+	entry, exists := cache.entries[address]
+	if !exists {
+		entry = &browserCookieEntry{done: make(chan struct{})}
+		cache.entries[address] = entry
+		cache.mu.Unlock()
+		browser, err := chromeauth.ReadBrowserCookies(cache.taskCtx, address)
+		entry.cookies, entry.err = browser.Cookies, err
+		close(entry.done)
+		return entry.cookies, entry.err
+	}
+	cache.mu.Unlock()
+	select {
+	case <-entry.done:
+		return entry.cookies, entry.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *server) importCookieAccount(ctx context.Context, item cookieImportItem, proxy string, locale string, timezone string, readBrowser func(context.Context, string) (string, error)) (AdminAccount, error) {
 	cookies := item.Cookies
 	if address := strings.TrimSpace(item.CDP); address != "" {
-		browser, err := chromeauth.ReadCDPBrowser(ctx, address)
+		ReportTaskStep(ctx, TaskStepReading)
+		var err error
+		cookies, err = readBrowser(ctx, address)
 		if err != nil {
 			return AdminAccount{}, err
-		}
-		cookies = browser.Cookies
-		if strings.TrimSpace(locale) == "" {
-			locale = browser.Locale
-		}
-		if strings.TrimSpace(timezone) == "" {
-			timezone = browser.Timezone
 		}
 	}
 	state, err := aistudio.ParseCookieText(cookies)
@@ -322,6 +488,6 @@ func (s *server) importCookieAccount(ctx context.Context, item cookieImportItem,
 		return AdminAccount{}, err
 	}
 	return s.config.Admin.ImportAccountState(ctx, AccountStateInput{
-		Proxy: proxy, Locale: locale, Timezone: timezone, AuthUser: item.AuthUser, StorageState: state,
+		Label: item.Email, Proxy: proxy, Locale: locale, Timezone: timezone, AuthUser: item.AuthUser, StorageState: state,
 	})
 }

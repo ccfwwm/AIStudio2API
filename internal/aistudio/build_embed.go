@@ -40,7 +40,8 @@ type EmbeddingService interface {
 	Embed(context.Context, EmbeddingRequest) (EmbeddingResult, error)
 }
 
-// BuildProtectedTransport 原子完成 Build 代理请求的 fresh WAA proof、field 3 写入和同 context 发送，string 参数为写入页面的提示词
+// BuildProtectedTransport 原子完成 Build 代理请求的 fresh WAA proof、field 3 写入和同 context 发送
+// string 参数为写入页面的提示词
 type BuildProtectedTransport interface {
 	DoProtectedBuild(context.Context, AccountSelection, string, RPCRequest) (*RPCResponse, error)
 }
@@ -136,7 +137,7 @@ func (t *WorkerProtectedTransport) DoProtectedBuild(ctx context.Context, selecti
 	if err != nil {
 		return nil, err
 	}
-	return t.doPrepared(ctx, prompt, page, buildProofField, selection, rpc)
+	return t.doPrepared(ctx, prompt, page, "", selection, rpc)
 }
 
 // buildEmbedBatchLimit 是上游 batchEmbedContents 单次接受的最大请求数
@@ -157,17 +158,17 @@ func (c *Client) embed(ctx context.Context, request EmbeddingRequest) (Embedding
 	return result, nil
 }
 
-// embedBatch 发送一次 batchEmbedContents
 func (c *Client) embedBatch(ctx context.Context, transport BuildProtectedTransport, request EmbeddingRequest, requests []EmbedContentRequest) (EmbeddingResult, error) {
 	path, body, err := EncodeBuildEmbedRequest(request.Model, requests)
 	if err != nil {
 		return EmbeddingResult{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	proxy, err := EncodeBuildProxyRequest(path, body, true)
+	proxy, proofAt, err := EncodeBuildProxyRequest(path, body, true)
 	if err != nil {
 		return EmbeddingResult{}, fmt.Errorf("编码 Build 代理请求: %w", err)
 	}
 	rpc := newRPCRequest(buildProxyUnaryMethod, request.AccountID, request.ID, proxy, false)
+	rpc.ProofAt = proofAt
 	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
 	selection := AccountSelection{ModelID: request.Model, Method: "embedContent", AccountID: request.AccountID}
 	inputs := make([]Content, 0, len(requests))
@@ -183,7 +184,9 @@ func (c *Client) embedBatch(ctx context.Context, transport BuildProtectedTranspo
 		return EmbeddingResult{}, err
 	}
 	defer response.Body.Close()
-	return DecodeBuildEmbedResponse(response.Body, len(requests))
+	result, err := DecodeBuildEmbedResponse(response.Body, len(requests))
+	response.finish(err)
+	return result, err
 }
 
 // Embed 在支持模型的账户 Build 通道上调用 batchEmbedContents，额度错误写入 build:<模型> 冷却后换账户重试

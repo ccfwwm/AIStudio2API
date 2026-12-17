@@ -1,8 +1,7 @@
 import type { OrbState } from 'thinking-orbs/engine'
-import { useI18n } from '@/i18n'
+import { useI18n, type TranslationKey } from '@/i18n'
 import type { VoiceDetail } from '@/types'
 
-// SpeechVoice 是官网语音页 Voice Design 的一个示例声音：标题、描述、试听音频与卡片动画
 interface SpeechVoice {
   id: string
   title: string
@@ -13,15 +12,35 @@ interface SpeechVoice {
 
 const { t } = useI18n()
 
-// voiceTraits 返回目录音色的官网描述与音高
+// valueKeys 是目录音色音高与性别取值的翻译键，未列出的取值原样显示
+const valueKeys: Partial<Record<string, TranslationKey>> = {
+  Deep: 'pg.pitch.deep',
+  Lower: 'pg.pitch.lower',
+  Low: 'pg.pitch.low',
+  'Lower middle': 'pg.pitch.lowerMiddle',
+  'Medium-low': 'pg.pitch.mediumLow',
+  Middle: 'pg.pitch.middle',
+  Medium: 'pg.pitch.medium',
+  'Medium-high': 'pg.pitch.mediumHigh',
+  High: 'pg.pitch.high',
+  Higher: 'pg.pitch.higher',
+  'Very high': 'pg.pitch.veryHigh',
+  Masculine: 'pg.gender.masculine',
+  Feminine: 'pg.gender.feminine',
+}
+
+export function voiceValue(value: string): string {
+  const key = valueKeys[value]
+  return key ? t(key) : value
+}
+
 export function voiceTraits(voice: VoiceDetail): string[] {
   return [
     ...(voice.descriptions ?? []),
-    ...(voice.pitch ? [t('pg.pitchValue').replace('{pitch}', voice.pitch)] : []),
+    ...(voice.pitch ? [t('pg.pitchValue').replace('{pitch}', voiceValue(voice.pitch))] : []),
   ]
 }
 
-// speechVoices 返回当前界面语言的官网语音页“Explore thousands of voices”示例声音
 export function speechVoices(): SpeechVoice[] {
   return [
     {

@@ -1,203 +1,240 @@
 package aistudio
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"net/http"
+	"slices"
 	"strings"
-	"sync"
-	"time"
 )
 
-const (
-	// assistantAppletKind 是写代码助手应用在账户运行状态中的资源类型
-	assistantAppletKind = "assistant-applet"
-	// assistantAppletIdle 是写代码助手应用闲置后被巡检删除的时长
-	assistantAppletIdle = time.Hour
-)
+// assistantTrajectoryLimit 是账户运行状态保存的可续接 trajectory 数上限
+const assistantTrajectoryLimit = 200
 
-// assistantLink 是对话中一组连续的模型轮或其余轮次结束处的累积摘要
-type assistantLink struct {
-	end    int
-	model  bool
-	digest string
+// assistantApplet 按 docs/build.md「对话与应用」记录账户的 Build 应用与可续接 trajectory
+// 内存读写受 AccountPool.mu 保护，持久写回经 AccountPool.updateRuntime 事务锁同步
+type assistantApplet struct {
+	ID string `json:"id"`
+	// Trajectories 是可续接的 trajectory，最近续接的排在末尾
+	Trajectories []assistantTrajectory `json:"trajectories,omitempty"`
 }
 
-// assistantSessionKey 是请求所用 API key 与到应用中最后一轮模型回复为止的对话摘要
-type assistantSessionKey struct {
-	apiKey string
-	digest string
+// assistantTrajectory 是应用中一段可续接的对话
+type assistantTrajectory struct {
+	// Tip 是请求所用 API key 与到最后一轮模型回复为止的对话摘要合成的续接位置
+	Tip string `json:"tip"`
+	// CallTip 是请求所用 API key 与到最后一轮模型回复为止、函数调用按服务生成的调用 ID 与名称计入的续接位置，不含调用或缺少 ID 时为空
+	CallTip string `json:"call_tip,omitempty"`
+	ID      string `json:"id"`
+	// Cursor 是 StreamRunAgentTask 返回的最新游标，用于续接时的 field 8 与 field 13
+	Cursor int64 `json:"cursor,omitempty"`
+	// InteractionID 是 StreamRunAgentTask 返回的交互 ID，用于续接时的 field 13
+	InteractionID string `json:"interaction_id,omitempty"`
+	// Protocol 是创建或最近续接该 trajectory 所用的协议（agency 或 legacy）
+	Protocol string `json:"protocol,omitempty"`
+	// HistoryGroups 是开启 trajectory 时转录在自定义指令中的开头分组数
+	HistoryGroups int `json:"history_groups,omitempty"`
+	// Context 是 trajectory 中最近一个说明文件的系统提示词与函数声明摘要，trajectory 没有说明文件时为空
+	Context string `json:"context,omitempty"`
 }
 
-// assistantSession 是一段对话所在的写代码助手应用
-type assistantSession struct {
-	accountID string
-	applet    string
-	// key 是可继续时在 tips 中的键
-	key assistantSessionKey
-	// transcribed 表示应用中有以 user 轮转录的模型历史轮
-	transcribed bool
-	busy        bool
-	usedAt      time.Time
-}
-
-// assistantSessions 是本进程创建的写代码助手应用与其中可继续的对话
-type assistantSessions struct {
-	mu      sync.Mutex
-	tips    map[assistantSessionKey]*assistantSession
-	applets map[string]*assistantSession
-}
-
-func newAssistantSessions() *assistantSessions {
-	return &assistantSessions{tips: make(map[assistantSessionKey]*assistantSession), applets: make(map[string]*assistantSession)}
-}
-
-// assistantLinks 把对话按连续的模型轮与其余轮次分组，返回每组结束处的累积摘要
-func assistantLinks(contents []Content) []assistantLink {
-	var links []assistantLink
-	digest := ""
-	for start := 0; start < len(contents); {
-		model := contents[start].Role == RoleAssistant
-		end := start
-		var parts []Part
-		for ; end < len(contents) && (contents[end].Role == RoleAssistant) == model; end++ {
-			parts = append(parts, contents[end].Parts...)
-		}
-		digest = assistantLinkDigest(digest, model, parts)
-		links = append(links, assistantLink{end: end, model: model, digest: digest})
-		start = end
-	}
-	return links
-}
-
-// assistantLinkDigest 返回在 previous 之后接上一组轮次的摘要：正文 Part 直接连接后去掉首尾空白，函数调用计入名称与规范参数，函数结果计入规范内容，其余 Part 去掉签名、内联数据以其 SHA-256 计入；思考与调用 ID 不计入，客户端回传的模型轮与服务输出的同一回复得到同一摘要
-func assistantLinkDigest(previous string, model bool, parts []Part) string {
-	var text []string
-	items := []any{}
-	for _, part := range parts {
-		switch {
-		case part.Thought:
-		case part.FunctionCall != nil:
-			items = append(items, []any{part.FunctionCall.Name, canonicalJSON(part.FunctionCall.Arguments)})
-		case part.FunctionResult != nil:
-			items = append(items, []any{canonicalJSON(part.FunctionResult.Content)})
-		case part.Text != "":
-			text = append(text, part.Text)
-		case !part.payload():
-		default:
-			part.ThoughtSignature = ""
-			if part.InlineData != nil {
-				sum := sha256.Sum256(part.InlineData.Data)
-				part.InlineData = &Blob{MIME: part.InlineData.MIME, Data: sum[:]}
-			}
-			items = append(items, part)
-		}
-	}
-	encoded, _ := json.Marshal([]any{previous, model, strings.TrimSpace(strings.Join(text, "")), items})
-	sum := sha256.Sum256(encoded)
+// assistantTip 返回 API key 与对话摘要合成的续接位置，运行状态中不保存明文 key
+func assistantTip(apiKey string, digest string) string {
+	sum := sha256.Sum256([]byte(apiKey + "\x00" + digest))
 	return hex.EncodeToString(sum[:])
 }
 
-// canonicalJSON 返回键按字典序排列、不含空白的 JSON，不是 JSON 时返回去掉首尾空白的原文
-func canonicalJSON(raw json.RawMessage) string {
-	var value any
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if decoder.Decode(&value) != nil {
-		return strings.TrimSpace(string(raw))
+// assistantTipLink 返回非模型结尾对话最后一组之前的模型轮分组，最后一组是模型轮或之前没有模型轮时为 -1
+func assistantTipLink(links []turnLink) int {
+	if len(links) < 2 || links[len(links)-1].model {
+		return -1
 	}
-	encoded, _ := json.Marshal(value)
-	return string(encoded)
+	return len(links) - 2
 }
 
-// findLocked 在 links 中从后往前找到之后还有新轮次、且本进程保存过的模型回复，返回所在会话、键与新轮次的开头
-func (store *assistantSessions) findLocked(apiKey string, links []assistantLink) (*assistantSession, assistantSessionKey, int) {
-	for index := len(links) - 2; index >= 0; index-- {
-		if !links[index].model {
-			continue
+// assistantCallLinkDigest 计算在 previous 后接含函数调用的模型轮的备选摘要（仅计入非空调用 ID 与名称）
+// 不含函数调用或存在缺少 ID 的调用时返回 false
+func assistantCallLinkDigest(previous string, parts []Part) (string, bool) {
+	calls := 0
+	digest, ok := encodeTurnLinkDigest(previous, true, parts, func(call *FunctionCall) (any, bool) {
+		if call.ID == "" {
+			return nil, false
 		}
-		key := assistantSessionKey{apiKey: apiKey, digest: links[index].digest}
-		if session := store.tips[key]; session != nil {
-			return session, key, links[index].end
-		}
+		calls++
+		return []any{call.ID, call.Name}, true
+	})
+	if !ok || calls == 0 {
+		return "", false
 	}
-	return nil, assistantSessionKey{}, 0
+	return digest, true
 }
 
-// account 返回对话可继续的应用所属账户，没有时返回空
-func (store *assistantSessions) account(apiKey string, links []assistantLink) string {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if session, _, _ := store.findLocked(apiKey, links); session != nil {
-		return session.accountID
+// assistantNextTips 返回在 rawContents（分组 links）后接本轮回复 reply 后的精确与备选续接位置
+// 末尾已为模型轮时合并进同一分组，与 turnLinks 口径一致
+func assistantNextTips(apiKey string, rawContents []Content, links []turnLink, reply []Part) (string, string) {
+	prevDigest := ""
+	parts := reply
+	if last := len(links) - 1; last >= 0 {
+		if links[last].model {
+			groupStart := 0
+			if last > 0 {
+				groupStart = links[last-1].end
+				prevDigest = links[last-1].digest
+			}
+			combined := make([]Part, 0, len(reply))
+			for _, content := range rawContents[groupStart:links[last].end] {
+				combined = append(combined, content.Parts...)
+			}
+			parts = append(combined, reply...)
+		} else {
+			prevDigest = links[last].digest
+		}
+	}
+	tip := assistantTip(apiKey, turnLinkDigest(prevDigest, true, parts))
+	callTip := ""
+	if digest, ok := assistantCallLinkDigest(prevDigest, parts); ok {
+		callTip = assistantTip(apiKey, digest)
+	}
+	return tip, callTip
+}
+
+// assistantMatchTips 返回对话最后一组之前的模型轮的精确续接位置、按调用 ID 的备选续接位置与之后新轮次的开头
+func assistantMatchTips(apiKey string, contents []Content, links []turnLink) (string, string, int, bool) {
+	index := assistantTipLink(links)
+	if index < 0 {
+		return "", "", 0, false
+	}
+	tip := assistantTip(apiKey, links[index].digest)
+	callTip := ""
+	if len(contents) >= links[index].end {
+		groupStart := 0
+		previous := ""
+		if index > 0 {
+			groupStart = links[index-1].end
+			previous = links[index-1].digest
+		}
+		var parts []Part
+		for _, content := range contents[groupStart:links[index].end] {
+			parts = append(parts, content.Parts...)
+		}
+		if digest, ok := assistantCallLinkDigest(previous, parts); ok {
+			callTip = assistantTip(apiKey, digest)
+		}
+	}
+	return tip, callTip, links[index].end, true
+}
+
+// matchAssistantTrajectory 返回应用中续接位置匹配 tip 或 callTip 的 trajectory，优先精确匹配 tip
+func matchAssistantTrajectory(applet *assistantApplet, tip string, callTip string) (assistantTrajectory, bool) {
+	if applet == nil {
+		return assistantTrajectory{}, false
+	}
+	if index := slices.IndexFunc(applet.Trajectories, func(trajectory assistantTrajectory) bool { return trajectory.Tip == tip }); index >= 0 {
+		return applet.Trajectories[index], true
+	}
+	if callTip != "" {
+		if index := slices.IndexFunc(applet.Trajectories, func(trajectory assistantTrajectory) bool {
+			return trajectory.CallTip != "" && trajectory.CallTip == callTip
+		}); index >= 0 {
+			return applet.Trajectories[index], true
+		}
+	}
+	return assistantTrajectory{}, false
+}
+
+// assistantAppletID 返回账户保存的应用 ID，没有时为空
+func (l *AccountLease) assistantAppletID() string {
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	if applet := l.account.runtime.Assistant; applet != nil {
+		return applet.ID
 	}
 	return ""
 }
 
-// claim 取出对话可继续的会话并标为进行中，返回会话与新轮次的开头；会话属于其他账户时放弃该会话
-func (store *assistantSessions) claim(apiKey string, accountID string, links []assistantLink) (*assistantSession, int) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	session, key, start := store.findLocked(apiKey, links)
-	if session == nil {
+// findAssistantTrajectory 返回对话最后一组之前的模型轮在账户应用中可续接的 trajectory 与之后新轮次的开头，没有时返回 nil
+func (l *AccountLease) findAssistantTrajectory(apiKey string, contents []Content, links []turnLink) (*assistantTrajectory, int) {
+	tip, callTip, start, ok := assistantMatchTips(apiKey, contents, links)
+	if !ok {
 		return nil, 0
 	}
-	delete(store.tips, key)
-	if session.accountID != accountID {
-		delete(store.applets, session.applet)
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	trajectory, matched := matchAssistantTrajectory(l.account.runtime.Assistant, tip, callTip)
+	if !matched {
 		return nil, 0
 	}
-	session.busy = true
-	return session, start
+	return &trajectory, start
 }
 
-// open 记录新建的应用，会话为进行中
-func (store *assistantSessions) open(accountID string, applet string) *assistantSession {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	session := &assistantSession{accountID: accountID, applet: applet, busy: true}
-	store.applets[applet] = session
-	return session
+// setAssistantApplet 把新建的应用写入账户运行状态，替换之前的应用与其中的 trajectory
+func (l *AccountLease) setAssistantApplet(applet string) error {
+	_, err := l.pool.updateRuntime(l.account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		runtimeState.Assistant = &assistantApplet{ID: applet}
+		return true, nil, nil
+	})
+	return err
 }
 
-// finish 结束会话上的请求：key 不为空时保存为可继续，否则放弃会话，应用留待巡检删除
-func (store *assistantSessions) finish(session *assistantSession, key *assistantSessionKey, transcribed bool) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	session.busy = false
-	if key == nil {
-		delete(store.applets, session.applet)
+// storeAssistantTrajectory 将 trajectory 新续接位置写入账户运行状态，替换同 ID/Tip/CallTip 的旧条目
+// 超出 assistantTrajectoryLimit 时丢弃最早条目；账户当前应用已非 applet 时跳过写入
+func (l *AccountLease) storeAssistantTrajectory(applet string, trajectory assistantTrajectory) error {
+	_, err := l.pool.updateRuntime(l.account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		current := runtimeState.Assistant
+		if current == nil || current.ID != applet {
+			return false, nil, nil
+		}
+		kept := slices.DeleteFunc(current.Trajectories, func(item assistantTrajectory) bool {
+			return item.ID == trajectory.ID || item.Tip == trajectory.Tip || trajectory.CallTip != "" && item.CallTip == trajectory.CallTip
+		})
+		kept = append(kept, trajectory)
+		current.Trajectories = kept[max(0, len(kept)-assistantTrajectoryLimit):]
+		return true, nil, nil
+	})
+	return err
+}
+
+// dropAssistantTrajectory 从账户运行状态删除续接位置 tip，该 trajectory 不再续接
+func (l *AccountLease) dropAssistantTrajectory(tip string) error {
+	_, err := l.pool.updateRuntime(l.account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		current := runtimeState.Assistant
+		if current == nil {
+			return false, nil, nil
+		}
+		count := len(current.Trajectories)
+		current.Trajectories = slices.DeleteFunc(current.Trajectories, func(item assistantTrajectory) bool { return item.Tip == tip })
+		return len(current.Trajectories) != count, nil, nil
+	})
+	return err
+}
+
+// finishAssistantGeneration 持 l.pool.mu 清除 assistantBusy 并唤醒等待者，允许账户接新 -build 请求
+// 租约本身保留至回复后的伴随请求结束再释放
+func (l *AccountLease) finishAssistantGeneration() {
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	if l.channel != ChannelAssistant || l.assistantDone {
 		return
 	}
-	session.key = *key
-	session.transcribed = transcribed
-	session.usedAt = time.Now()
-	store.tips[*key] = session
+	l.assistantDone = true
+	l.account.assistantBusy = false
+	l.pool.notifyLocked()
 }
 
-// expire 放弃闲置超过 assistantAppletIdle 的会话，返回 applets 中可以删除的应用：本进程没有会话或会话已闲置
-func (store *assistantSessions) expire(applets []string, now time.Time) []string {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	var idle []string
-	for _, applet := range applets {
-		session := store.applets[applet]
-		if session != nil && (session.busy || now.Sub(session.usedAt) < assistantAppletIdle) {
-			continue
-		}
-		if session != nil {
-			delete(store.tips, session.key)
-			delete(store.applets, applet)
-		}
-		idle = append(idle, applet)
+// assistantTrajectoryAccountFor 返回对话可续接的 trajectory 所在的账户（支持精确摘要与调用 ID 备选匹配），没有时为空
+func (p *AccountPool) assistantTrajectoryAccountFor(apiKey string, contents []Content, links []turnLink) string {
+	tip, callTip, _, ok := assistantMatchTips(apiKey, contents, links)
+	if !ok {
+		return ""
 	}
-	return idle
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, account := range p.accounts {
+		if _, matched := matchAssistantTrajectory(account.runtime.Assistant, tip, callTip); matched {
+			return account.ID
+		}
+	}
+	return ""
 }
 
 // AssistantService 是可以查询写代码助手对话所在账户的生成服务
@@ -205,45 +242,43 @@ type AssistantService interface {
 	AssistantAccount(context.Context, GenerateRequest) string
 }
 
-// AssistantAccount 返回 -build 请求的历史所在应用的账户，没有可继续的对话时返回空
+// assistantSystemFirstTurn 返回把原始系统指令 system 作为首条 user 轮拼到以 assistant 开头对话前面的候选形态；不适用时返回 false
+func assistantSystemFirstTurn(system []string, contents []Content) ([]Content, bool) {
+	if len(contents) == 0 || contents[0].Role != RoleAssistant {
+		return nil, false
+	}
+	text := SystemText(system)
+	if strings.TrimSpace(text) == "" {
+		return nil, false
+	}
+	return append([]Content{{Role: RoleUser, Parts: []Part{{Text: text}}}}, contents...), true
+}
+
+// resolveAssistantSystemTurn 在以 assistant 开头且带系统指令的对话直接续接失败时，
+// 若把原始系统指令作为首条 user 轮能匹配已保存 trajectory 则切换为该形态，否则保留显式 System
+func (l *AccountLease) resolveAssistantSystemTurn(apiKey string, system []string, contents []Content) ([]string, []Content) {
+	alt, ok := assistantSystemFirstTurn(system, contents)
+	if !ok {
+		return system, contents
+	}
+	if trajectory, _ := l.findAssistantTrajectory(apiKey, contents, turnLinks(contents)); trajectory != nil {
+		return system, contents
+	}
+	if trajectory, _ := l.findAssistantTrajectory(apiKey, alt, turnLinks(alt)); trajectory != nil {
+		return nil, alt
+	}
+	return system, contents
+}
+
+// AssistantAccount 返回 -build 请求的对话可续接的 trajectory 所在账户，没有时返回空
 func (s *PooledService) AssistantAccount(ctx context.Context, request GenerateRequest) string {
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
-	_, contents := s.generateTurns(request)
-	return s.client.assistants.account(apiKey, assistantLinks(contents))
-}
-
-// ReclaimIdleAssistantApplets 删除各账户中闲置超过 assistantAppletIdle 或本进程没有对应对话的写代码助手应用，没有空闲槽位的账户跳过本轮
-func (s *PooledService) ReclaimIdleAssistantApplets(ctx context.Context) error {
-	var reclaimErr error
-	for accountID, applets := range s.pool.resourcesOfKind(assistantAppletKind) {
-		idle := s.client.assistants.expire(applets, time.Now())
-		if len(idle) == 0 {
-			continue
-		}
-		lease, _, _ := s.pool.TryAcquireFor(ctx, AccountSelection{AccountID: accountID})
-		if lease == nil {
-			continue
-		}
-		leaseCtx := ContextWithAccountLease(ctx, lease)
-		for _, applet := range idle {
-			reclaimErr = errors.Join(reclaimErr, s.deleteAssistantApplet(leaseCtx, accountID, applet))
-		}
-		reclaimErr = errors.Join(reclaimErr, lease.Release())
+	system, contents := s.generateTurns(request)
+	if account := s.pool.assistantTrajectoryAccountFor(apiKey, contents, turnLinks(contents)); account != "" {
+		return account
 	}
-	return reclaimErr
-}
-
-// deleteAssistantApplet 删除写代码助手应用并解除账户绑定，应用已不存在时同样解除绑定
-func (s *PooledService) deleteAssistantApplet(ctx context.Context, accountID string, applet string) error {
-	body, _ := json.Marshal([]any{applet})
-	response, err := s.client.do(ctx, "DeleteApplet", accountID, "", body, false)
-	if err == nil {
-		_, err = io.Copy(io.Discard, response.Body)
-		err = errors.Join(err, response.Body.Close())
+	if alt, ok := assistantSystemFirstTurn(system, contents); ok {
+		return s.pool.assistantTrajectoryAccountFor(apiKey, alt, turnLinks(alt))
 	}
-	var rpcErr *RPCError
-	if err != nil && !(errors.As(err, &rpcErr) && rpcErr.StatusCode == http.StatusNotFound) {
-		return fmt.Errorf("删除写代码助手应用 %s: %w", applet, err)
-	}
-	return s.pool.UnbindResource(applet)
+	return ""
 }

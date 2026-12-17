@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import App from './App.vue'
 import { afterTask } from './lazy'
+import { libraryPageLoader, playgroundPageLoader } from './playground/preload'
 
 declare module 'vue-router' {
   // RouteMeta 中 studio 表示 API 试用页，其余路由为管理端主页面
@@ -12,14 +13,13 @@ declare module 'vue-router' {
 // studio 为 API 试用页的路由信息，路径与官网 Playground 相同
 const studio = { studio: true }
 
-// routes 为管理端主页面与 API 试用页
 const routes: RouteRecordRaw[] = [
   { path: '/', name: 'console', component: App },
   { path: '/login', name: 'login', component: App },
   {
     path: '/prompts/new_chat',
     name: 'prompt',
-    component: () => import('@/playground/PlaygroundPage.vue').then(afterTask),
+    component: playgroundPageLoader.load,
     meta: studio,
   },
   {
@@ -28,11 +28,13 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/playground/media/ImageRoute.vue').then(afterTask),
     meta: studio,
   },
+  // 视频页与官网一样转到对话页，以目录别名 omni-featured 选中当前的 Omni 模型
   {
     path: '/prompts/new_video',
-    name: 'video',
-    component: () => import('@/playground/media/VideoPage.vue').then(afterTask),
-    meta: studio,
+    redirect: (to) => ({
+      path: '/prompts/new_chat',
+      query: { ...to.query, model: 'omni-featured' },
+    }),
   },
   {
     path: '/generate-speech',
@@ -55,7 +57,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/library',
     name: 'library',
-    component: () => import('@/playground/LibraryPage.vue').then(afterTask),
+    component: libraryPageLoader.load,
     meta: studio,
   },
   {

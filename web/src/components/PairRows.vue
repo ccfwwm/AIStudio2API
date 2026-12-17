@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { useI18n } from '@/i18n'
-import UiIcon from './UiIcon.vue'
+import AppendRows from './AppendRows.vue'
 import UiSelect from './UiSelect.vue'
 
 interface Option {
@@ -19,7 +18,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ change: [value: string] }>()
 
-const { t } = useI18n()
 const fieldClass =
   'w-full min-w-0 rounded-md border border-line bg-canvas px-2.5 py-1.5 text-xs text-white transition focus:border-blue-500 focus:outline-none'
 
@@ -35,9 +33,9 @@ function parse(value: string): [string, string][] {
     })
 }
 
-// serialize 只写回左右都已填写的行
 function serialize(rows: [string, string][]): string {
   return rows
+    .map(([left, right]) => [left.trim(), right.trim()] as const)
     .filter(([left, right]) => left !== '' && right !== '')
     .map(([left, right]) => `${left}:${right}`)
     .join(',')
@@ -58,13 +56,11 @@ function withCurrent(options: Option[], value: string): Option[] {
     : [{ value, label: value }, ...options]
 }
 
-// update 修改一行的左值或右值并写回
 function update(index: number, side: 0 | 1, value: string): void {
   rows.value[index]![side] = value
   emit('change', serialize(rows.value))
 }
 
-// remove 删除一行并写回
 function remove(index: number): void {
   rows.value.splice(index, 1)
   emit('change', serialize(rows.value))
@@ -72,12 +68,8 @@ function remove(index: number): void {
 </script>
 
 <template>
-  <div class="space-y-2">
-    <div
-      v-for="(row, index) in rows"
-      :key="index"
-      class="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-1.5"
-    >
+  <AppendRows :rows="rows" :add-label="addLabel" @add="rows.push(['', ''])" @remove="remove">
+    <template #left="{ row, index }">
       <UiSelect
         v-if="leftOptions"
         :model-value="row[0]"
@@ -102,9 +94,11 @@ function remove(index: number): void {
         :aria-label="leftPlaceholder"
         autocomplete="off"
         spellcheck="false"
-        @change="update(index, 0, ($event.target as HTMLInputElement).value.trim())"
+        @input="update(index, 0, ($event.target as HTMLInputElement).value)"
+        @blur="update(index, 0, ($event.target as HTMLInputElement).value.trim())"
       />
-      <UiIcon name="chevronRight" :size="14" class="text-gray-500" />
+    </template>
+    <template #right="{ row, index }">
       <UiSelect
         :model-value="row[1]"
         :class="fieldClass"
@@ -120,22 +114,6 @@ function remove(index: number): void {
           {{ option.label }}
         </option>
       </UiSelect>
-      <button
-        type="button"
-        class="rounded-md p-1.5 text-gray-500 transition hover:bg-raised hover:text-gray-200"
-        :aria-label="t('common.delete')"
-        @click="remove(index)"
-      >
-        <UiIcon name="trash" :size="14" />
-      </button>
-    </div>
-    <button
-      type="button"
-      class="flex items-center gap-1.5 rounded-md border border-dashed border-line px-2.5 py-1.5 text-xs text-gray-400 transition hover:border-gray-600 hover:text-gray-200"
-      @click="rows.push(['', ''])"
-    >
-      <UiIcon name="add" :size="13" />
-      {{ addLabel }}
-    </button>
-  </div>
+    </template>
+  </AppendRows>
 </template>
