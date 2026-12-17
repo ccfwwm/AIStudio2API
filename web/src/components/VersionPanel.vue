@@ -1,25 +1,45 @@
 <script setup lang="ts">
-import { computed, onActivated, onUnmounted, ref, useTemplateRef, watch } from 'vue'
+import {
+  computed,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onUnmounted,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { api } from '@/api'
+import { serverTime, useSecondClock } from '@/elapsed'
 import { useI18n } from '@/i18n'
-import { markdown } from '@/markdown'
 import type { UpdateProgress, UpdateStatus } from '@/types'
+import CopyButton from '@/components/CopyButton.vue'
 import UiIcon from '@/components/UiIcon.vue'
 
-const props = defineProps<{ status: UpdateStatus | null; activeRequests: number }>()
+const props = defineProps<{
+  status: UpdateStatus | null
+  activeRequests: number
+  restartStalled: boolean
+}>()
 const emit = defineEmits<{ status: [UpdateStatus]; restarting: [] }>()
 const { t, locale, errorText, logText } = useI18n()
 const checking = ref(false)
 const confirming = ref(false)
 const phase = ref<'idle' | 'installing' | 'restarting'>('idle')
 const error = ref('')
-// progress 是安装期间最近一次读到的更新阶段与下载字节数
 const progress = ref<UpdateProgress | null>(null)
 
 const latest = computed(() => props.status?.latest ?? '')
-const notes = computed(() => markdown.render(props.status?.notes ?? ''))
+// notes 是 GitHub 渲染好的更新说明 HTML，其中的链接在新窗口打开
+const notes = computed(() => {
+  const document = new DOMParser().parseFromString(props.status?.notes ?? '', 'text/html')
+  for (const link of document.querySelectorAll('a')) {
+    link.target = '_blank'
+    link.rel = 'noreferrer'
+  }
+  return document.body.innerHTML
+})
 const notesBox = useTemplateRef<HTMLElement>('notesBox')
-// revealFrame 是放出下一段更新说明的动画帧，没有时为 0
 let revealFrame = 0
 
 // revealNotes 让更新说明的前两段随页面排版，其余段落每帧放出一段，首次排版中文时的字形读取与排版分散到多帧
@@ -35,7 +55,8 @@ function revealNotes(): void {
   }
   revealFrame = requestAnimationFrame(next)
 }
-watch(notes, revealNotes, { flush: 'post', immediate: true })
+watch(notes, revealNotes, { flush: 'post' })
+onMounted(revealNotes)
 onUnmounted(() => cancelAnimationFrame(revealFrame))
 const publishedAt = computed(() =>
   props.status?.published_at
@@ -47,16 +68,10 @@ const installable = computed(
 )
 const summary = computed(() => {
   if (phase.value === 'installing')
-    return t(
-      progress.value?.stage === 'verify'
-        ? 'version.verifying'
-        : progress.value?.stage === 'install'
-          ? 'version.installing'
-          : 'version.downloading',
-    )
-  if (phase.value === 'restarting') return t('version.restarting')
+    return t(progress.value?.stage === 'install' ? 'version.installing' : 'version.downloading')
+  if (phase.value === 'restarting') return props.restartStalled ? '' : t('version.restarting')
   if (props.status?.available) return t('version.available').replace('{version}', latest.value)
-  if (latest.value) return t('version.upToDate')
+  if (latest.value && !props.status?.error) return t('version.upToDate')
   return ''
 })
 // percent 是发行包的下载百分比，总大小未知时为 null
@@ -65,7 +80,6 @@ const percent = computed(() => {
   if (!value || value.total <= 0) return null
   return value.stage === 'download' ? Math.floor((value.downloaded / value.total) * 100) : 100
 })
-// sizeText 是已下载与总大小，按界面语言格式化为 MB
 const sizeText = computed(() => {
   const value = progress.value
   if (!value) return ''
@@ -77,35 +91,42 @@ const sizeText = computed(() => {
   const done = format.format(value.downloaded / 1e6)
   return value.total > 0 ? `${done} / ${format.format(value.total / 1e6)}` : done
 })
+const containerCommand = 'docker compose pull && docker compose up -d'
 const confirmText = computed(() =>
-  t('version.confirmText')
-    .replace('{version}', latest.value)
-    .replace('{count}', String(props.activeRequests)),
+  props.activeRequests > 0
+    ? t('version.confirmText')
+        .replace('{version}', latest.value)
+        .replace('{count}', String(props.activeRequests))
+    : t('version.confirmTextIdle').replace('{version}', latest.value),
 )
 
-// check 读取 GitHub 最新发行版本，refresh 为 true 时跳过服务端缓存
-async function check(refresh: boolean): Promise<void> {
-  checking.value = true
-  error.value = ''
+// check 读取 GitHub 最新发行版本，refresh 为 true 时跳过服务端缓存，silent 为 true 时在后台静默刷新不改变按钮状态
+async function check(refresh: boolean, silent = false): Promise<void> {
+  if (!silent) {
+    checking.value = true
+    error.value = ''
+  }
   try {
     emit('status', await api.updateStatus(refresh))
   } catch (reason) {
-    error.value = errorText(reason)
+    if (!silent) error.value = errorText(reason)
   } finally {
-    checking.value = false
+    if (!silent) checking.value = false
   }
 }
 
-// install 下载并替换为最新版本，期间每 250 ms 读取一次更新进度，成功后通知上层等待重启
 async function install(): Promise<void> {
   confirming.value = false
   phase.value = 'installing'
   progress.value = null
   error.value = ''
   const timer = setInterval(() => {
-    api.updateStatus().then((status) => {
-      if (phase.value === 'installing' && status.progress) progress.value = status.progress
-    })
+    api
+      .updateStatus()
+      .then((status) => {
+        if (phase.value === 'installing' && status.progress) progress.value = status.progress
+      })
+      .catch(() => undefined)
   }, 250)
   try {
     emit('status', await api.applyUpdate())
@@ -120,7 +141,52 @@ async function install(): Promise<void> {
   emit('restarting')
 }
 
-onActivated(() => void check(false))
+const checkMessage = computed(() =>
+  props.status?.error_kind === 'rate_limited'
+    ? t('version.rateLimited')
+    : logText(props.status?.error ?? ''),
+)
+// retryAt 是服务端预计恢复并重新检查的本机时钟毫秒时刻，没有时为 0
+const retryAt = computed(() =>
+  props.status?.error && props.status.retry_at ? serverTime(props.status.retry_at) : 0,
+)
+const now = useSecondClock(() => retryAt.value > Date.now())
+const retryText = computed(() => {
+  if (retryAt.value <= now.value) return ''
+  const minutes = Math.ceil((retryAt.value - now.value) / 60_000)
+  return t(minutes <= 1 ? 'version.retryAtSoon' : 'version.retryAt')
+    .replace(
+      '{time}',
+      new Date(retryAt.value).toLocaleTimeString(locale.value, {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+    )
+    .replace('{minutes}', String(minutes))
+})
+
+let active = false
+let retryTimer = 0
+// scheduleRetry 在版本页显示期间于恢复时刻过后重新检查一次，服务端到时才再次访问 GitHub
+function scheduleRetry(): void {
+  window.clearTimeout(retryTimer)
+  if (!active || retryAt.value === 0) return
+  retryTimer = window.setTimeout(
+    () => phase.value === 'idle' && void check(false, props.status !== null),
+    Math.max(retryAt.value - Date.now(), 0) + 1000,
+  )
+}
+watch(retryAt, scheduleRetry)
+
+onActivated(() => {
+  active = true
+  void check(false, props.status !== null)
+  scheduleRetry()
+})
+onDeactivated(() => {
+  active = false
+  window.clearTimeout(retryTimer)
+})
 </script>
 
 <template>
@@ -149,13 +215,15 @@ onActivated(() => void check(false))
           <div v-if="status?.mode !== 'managed'">
             <dt class="text-xs text-gray-500">{{ t('version.latest') }}</dt>
             <dd class="mt-1 font-mono text-lg text-white">{{ latest || '—' }}</dd>
-            <dd v-if="publishedAt" class="mt-0.5 text-xs text-gray-500">{{ publishedAt }}</dd>
+            <dd class="mt-0.5 min-h-[1.125rem] text-xs text-gray-500">
+              {{ publishedAt }}
+            </dd>
           </div>
         </dl>
 
         <p
-          v-if="summary"
-          class="mt-4 text-sm"
+          v-if="status?.mode !== 'managed' || summary"
+          class="mt-4 min-h-[1.375rem] text-sm"
           :class="status?.available || phase !== 'idle' ? 'text-blue-300' : 'text-gray-400'"
           role="status"
         >
@@ -184,7 +252,10 @@ onActivated(() => void check(false))
           </p>
         </div>
 
-        <div class="mt-4 flex flex-wrap items-center gap-2">
+        <div
+          v-if="status?.mode !== 'managed' || installable || status?.url"
+          class="mt-4 flex min-h-10 flex-wrap items-center gap-2"
+        >
           <button
             v-if="status?.mode !== 'managed'"
             type="button"
@@ -242,10 +313,15 @@ onActivated(() => void check(false))
 
         <div v-if="status?.mode === 'container'" class="mt-4 text-sm text-gray-400">
           <p>{{ t('version.container') }}</p>
-          <code
-            class="mt-2 block overflow-x-auto rounded border border-line bg-canvas px-3 py-2 font-mono text-xs text-gray-200"
-            >docker compose pull &amp;&amp; docker compose up -d</code
+          <div
+            class="mt-2 flex items-center gap-2 rounded border border-line bg-canvas py-1.5 pr-1.5 pl-3"
           >
+            <code
+              class="min-w-0 flex-1 overflow-x-auto font-mono text-xs text-gray-200 select-all"
+              >{{ containerCommand }}</code
+            >
+            <CopyButton :text="containerCommand" :label="t('common.copy')" />
+          </div>
         </div>
         <p v-else-if="status?.mode === 'development'" class="mt-4 text-sm text-gray-400">
           {{ t('version.development') }}
@@ -254,12 +330,25 @@ onActivated(() => void check(false))
           {{ t('version.managed').replaceAll('{name}', status.managed_by ?? '') }}
         </p>
 
+        <div
+          v-if="status?.error"
+          role="status"
+          data-update-check-error
+          class="mt-4 rounded border border-amber-500/40 bg-amber-500/10 p-3 text-sm leading-6 text-amber-200"
+        >
+          <p class="break-words">{{ checkMessage }}</p>
+          <p v-if="retryText">{{ retryText }}</p>
+        </div>
         <p
-          v-if="error || status?.error"
+          v-if="restartStalled || error"
           role="alert"
           class="mt-4 rounded border border-red-500/40 bg-red-500/10 p-3 text-sm break-words text-red-300"
         >
-          {{ error || logText(status?.error ?? '') }}
+          {{
+            restartStalled
+              ? t('version.restartStalled').replace('{path}', status?.log_dir ?? '')
+              : error
+          }}
         </p>
       </article>
 
@@ -290,11 +379,6 @@ onActivated(() => void check(false))
   }
   to {
     transform: translateX(300%);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .update-indeterminate {
-    animation: none;
   }
 }
 </style>

@@ -25,15 +25,21 @@ const buildProxyUnaryMethod = "ProxyUnaryCall"
 const buildProofField = 3
 
 // buildThinkingLevels 把 thinking level 枚举换算为 Gemini API 名称
-var buildThinkingLevels = map[int64]string{1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "MINIMAL"}
+var buildThinkingLevels = map[int64]string{1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "MINIMAL", 5: "EXTRA_HIGH"}
 
 // buildModelDefaults 返回 Build 独有模型按目录推导的生成默认值
 func buildModelDefaults(model Model) GenerationDefaults {
 	thinking := model.Capabilities["thinking"]
-	return GenerationDefaults{MaxOutputTokens: model.OutputTokenLimit, Thinking: thinking, ThinkingLevel: thinking}
+	return GenerationDefaults{
+		MaxOutputTokens:          model.OutputTokenLimit,
+		MaxOutputTokensSupported: model.OutputTokenLimit > 0,
+		Thinking:                 thinking,
+		ThinkingLevel:            thinking,
+	}
 }
 
-// EncodeBuildGenerateRequest 编码 Build 代理转发的 Gemini API 路径与 JSON 请求体，unary 使用 generateContent
+// EncodeBuildGenerateRequest 编码 Build 代理的 Gemini API 路径与请求体，见 docs/build.md「9.4 Gemini API 请求映射」
+// unary 为 true 时走 :generateContent，否则走 :streamGenerateContent
 func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefaults, imageRoute bool, unary bool) (string, []byte, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if model == "" {
@@ -138,12 +144,13 @@ func buildSystemInstruction(system []string) map[string]any {
 	return map[string]any{"parts": parts}
 }
 
-// EncodeBuildProxyRequest 编码代理请求：ProxyStreamedCall 为 [路径, 请求体, WAA proof]，ProxyUnaryCall 追加 HTTP 方法
-func EncodeBuildProxyRequest(path string, body []byte, unary bool) ([]byte, error) {
+// EncodeBuildProxyRequest 编码代理外层，见 docs/build.md「9.2 代理 RPC 与 WAA」
+// ProxyStreamedCall 为 [路径, 请求体, WAA proof]，ProxyUnaryCall 追加 "POST"；返回正文与 proof 占位起始字节
+func EncodeBuildProxyRequest(path string, body []byte, unary bool) ([]byte, int, error) {
 	if unary {
-		return json.Marshal([]any{path, string(body), nil, http.MethodPost})
+		return marshalWAAArray([]any{path, string(body), nil, http.MethodPost}, buildProofField)
 	}
-	return json.Marshal([]any{path, string(body), nil})
+	return marshalWAAArray([]any{path, string(body), nil}, buildProofField)
 }
 
 // buildUsesUnary 判断模型是否需要订阅权益，需要时经 ProxyUnaryCall 单次代理调用
@@ -166,15 +173,14 @@ func buildBindingPrompt(body []byte) (string, error) {
 }
 
 func encodeBuildContents(contents []Content) ([]any, error) {
-	wire := make([]any, 0, len(contents))
-	var pendingCalls []FunctionCall
-	for index, content := range contents {
+	linked, err := linkedContents(contents)
+	if err != nil {
+		return nil, err
+	}
+	wire := make([]any, 0, len(linked))
+	for index, content := range linked {
 		if len(content.Parts) == 0 {
 			continue
-		}
-		content, err := linkFunctionResults(content, &pendingCalls)
-		if err != nil {
-			return nil, fmt.Errorf("编码 content %d: %w", index, err)
 		}
 		role := "user"
 		switch content.Role {
@@ -217,10 +223,10 @@ func encodeBuildPart(part Part) (map[string]any, error) {
 			wire["thought"] = true
 		}
 	case part.InlineData != nil:
-		if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
+		if part.InlineData.MIME == "" || part.InlineData.Empty() {
 			return nil, fmt.Errorf("inline data 缺少 MIME 或数据")
 		}
-		inline := map[string]any{"mimeType": part.InlineData.MIME, "data": base64.StdEncoding.EncodeToString(part.InlineData.Data)}
+		inline := map[string]any{"mimeType": part.InlineData.MIME, "data": BlobBase64JSON{blob: part.InlineData}}
 		if part.DisplayName != "" {
 			inline["displayName"] = part.DisplayName
 		}
@@ -253,12 +259,10 @@ func encodeBuildPart(part Part) (map[string]any, error) {
 			signature = part.FunctionCall.ThoughtSignature
 		}
 		if signature == "" {
+			// 上游校验历史函数调用的思考签名，缺失时写入官网约定跳过校验的占位串
 			signature = "skip_thought_signature_validator"
 		}
 	case part.FunctionResult != nil:
-		if part.FunctionResult.Name == "" {
-			return nil, fmt.Errorf("function result 缺少名称且无法唯一关联调用")
-		}
 		response, err := buildJSONObject(part.FunctionResult.Content)
 		if err != nil {
 			return nil, fmt.Errorf("function result content: %w", err)
@@ -683,7 +687,8 @@ type buildGrounding struct {
 // buildChunkSources 把 Gemini API grounding chunk 字段映射为规范来源
 var buildChunkSources = map[string]string{"web": "web", "image": "image", "retrievedContext": "retrieved_context", "maps": "maps"}
 
-// BuildStreamDecoder 把 Build 代理返回的 Gemini API 响应块转换为规范事件
+// BuildStreamDecoder 将 Build 代理返回的 Gemini API 响应块转为规范事件，见 docs/build.md「9.5 响应、终止与 usage」
+// 非并发安全，每个响应流独占一个实例
 type BuildStreamDecoder struct {
 	usage    *Usage
 	finished bool
@@ -720,7 +725,7 @@ func (d *BuildStreamDecoder) Decode(raw []byte) ([]Event, error) {
 	if len(response.Candidates) == 0 {
 		if response.PromptFeedback != nil && response.PromptFeedback.BlockReason != "" {
 			feedback := response.PromptFeedback
-			return nil, &PromptFeedbackError{Reason: buildEnumName(feedback.BlockReason, "BLOCK_REASON_"), Message: feedback.BlockReasonMessage, SafetyRatings: feedback.SafetyRatings, Raw: cloneRaw(raw)}
+			return nil, &PromptFeedbackError{Reason: buildEnumName(feedback.BlockReason, "BLOCK_REASON_"), Message: feedback.BlockReasonMessage, SafetyRatings: feedback.SafetyRatings, Usage: frameUsage, Raw: cloneRaw(raw)}
 		}
 		return nil, nil
 	}
@@ -1035,7 +1040,8 @@ func buildProxyResponseBody(raw json.RawMessage, path string) ([]byte, error) {
 	return nil, &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: path, Detail: "代理响应缺少正文", Raw: cloneRaw(raw)}
 }
 
-// sendBuild 编码并发送 Build 代理请求，返回响应与含 finishReason 校验的解码
+// sendBuild 编码并发送 Build 代理请求，返回响应与含 finishReason 校验的解码函数
+// 非强制单次模型遇上游不支持原生 unary（405/501/code 12）时切回流式代理重试一次
 func (c *Client) sendBuild(ctx context.Context, request GenerateRequest, entry modelEntry) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
 	unary := request.Unary || buildUsesUnary(entry.model)
 	response, decoder, err := c.sendBuildMode(ctx, request, entry, unary, "")
@@ -1057,7 +1063,7 @@ func (c *Client) sendBuildMode(ctx context.Context, request GenerateRequest, ent
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	proxy, err := EncodeBuildProxyRequest(path, body, unary)
+	proxy, proofAt, err := EncodeBuildProxyRequest(path, body, unary)
 	if err != nil {
 		return nil, nil, fmt.Errorf("编码 Build 代理请求: %w", err)
 	}
@@ -1069,8 +1075,9 @@ func (c *Client) sendBuildMode(ctx context.Context, request GenerateRequest, ent
 	if unary {
 		mode = "native"
 	}
-	reportUpstreamMode(ctx, method, mode, reason)
+	reportUpstreamMode(ctx, method, mode, 0, reason)
 	rpc := newRPCRequest(method, request.AccountID, request.ID, proxy, !unary)
+	rpc.ProofAt = proofAt
 	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err != nil {
@@ -1111,7 +1118,7 @@ func (l *AccountLease) buildModel(modelID string) (Model, bool) {
 	defer l.pool.mu.Unlock()
 	for _, model := range l.account.buildModels {
 		if model.ID == modelID {
-			return cloneModels([]Model{model})[0], true
+			return cloneModel(model), true
 		}
 	}
 	return Model{}, false

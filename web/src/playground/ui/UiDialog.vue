@@ -8,27 +8,41 @@ import {
   DialogTitle,
   VisuallyHidden,
 } from 'reka-ui'
+import { ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import UiIcon from './UiIcon.vue'
 
 const open = defineModel<boolean>('open', { required: true })
 // headerless 的对话框不显示标题栏，标题只供读屏
+// scrim 的对话框以 30% 不透明的页面底色盖住整个页面
 withDefaults(
-  defineProps<{ title: string; width?: string; closable?: boolean; headerless?: boolean }>(),
-  { width: '560px', closable: true, headerless: false },
+  defineProps<{
+    title: string
+    width?: string
+    closable?: boolean
+    headerless?: boolean
+    scrim?: boolean
+  }>(),
+  { width: '560px', closable: true, headerless: false, scrim: false },
 )
 const { t } = useI18n()
+// shown 在首次打开后保持为真，对话框首次打开前不挂载浮层与内容
+const shown = ref(open.value)
+watch(open, (value) => (shown.value ||= value))
 </script>
 
 <template>
   <DialogRoot v-model:open="open">
-    <DialogPortal>
-      <DialogOverlay class="ms-dialog-overlay" />
+    <DialogPortal v-if="shown">
+      <DialogOverlay class="ms-dialog-overlay" :class="{ 'ms-dialog-scrim': scrim }" />
       <DialogContent class="ms-dialog" :style="{ width }" :aria-describedby="undefined">
         <VisuallyHidden v-if="headerless" as-child>
           <DialogTitle>{{ title }}</DialogTitle>
         </VisuallyHidden>
         <div v-else class="ms-dialog-header">
+          <span v-if="$slots.leading" class="ms-dialog-header-leading"
+            ><slot name="leading"
+          /></span>
           <DialogTitle class="ms-dialog-title">{{ title }}</DialogTitle>
           <span v-if="$slots.header" class="ms-dialog-header-actions"><slot name="header" /></span>
           <DialogClose
@@ -53,6 +67,11 @@ const { t } = useI18n()
   position: fixed;
   z-index: 900;
   inset: 0;
+}
+
+.ms-dialog-scrim {
+  background-color: var(--color-v3-surface);
+  opacity: 0.3;
 }
 
 .ms-dialog {
@@ -90,6 +109,15 @@ const { t } = useI18n()
   font-size: 16px;
   font-weight: 500;
   line-height: 24px;
+}
+
+.ms-dialog-header-leading {
+  display: flex;
+  margin-left: -8px;
+}
+
+.ms-dialog-header-leading + .ms-dialog-title {
+  margin-right: auto;
 }
 
 .ms-dialog-header-actions {

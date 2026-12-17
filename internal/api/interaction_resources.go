@@ -11,7 +11,9 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// interactionRecord 是已保存交互的资源对象与请求输入步骤，upstream、account 与 agent 是 agent 后台任务的上游 interaction ID、所属账户与 agent，stream 是后台交互的事件记录
+// interactionRecord 保存已持久化的交互资源对象与输入步骤
+// upstream、account 与 agent 记录后台 agent 任务的上游 interaction ID、所属账户与 agent 标识
+// stream 仅用于运行中或本进程创建的后台交互事件跟随，不参与持久化序列化
 type interactionRecord struct {
 	object   json.RawMessage
 	input    []json.RawMessage
@@ -43,7 +45,6 @@ func (record *interactionRecord) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// interactionEvent 是重放交互时的一条流式事件
 type interactionEvent struct {
 	kind  string
 	value map[string]any
@@ -64,8 +65,12 @@ func (s *server) storeInteraction(request interactionRequest, previous responseH
 		return
 	}
 	id, _ := object["id"].(string)
-	interaction := &interactionRecord{object: encoded, input: interactionInputSteps(request.Input), upstream: result.interactionID, account: result.accountID, agent: result.providerModel, stream: request.stream}
-	s.responseStates.Store(id, previous, result, responseState{Contents: current, Interaction: interaction})
+	inputSteps := request.inputSteps
+	if inputSteps == nil && len(request.Input) > 0 {
+		inputSteps = interactionInputSteps(request.Input)
+	}
+	interaction := &interactionRecord{object: encoded, input: inputSteps, upstream: result.interactionID, account: result.accountID, agent: result.providerModel, stream: request.stream}
+	s.responseStates.Store(id, previous, result, responseState{Contents: current, ToolSteps: request.toolSteps, Interaction: interaction})
 }
 
 // interactionInputSteps 把请求输入整理为输入步骤，连续的内容项合并为一个 user_input 步骤
@@ -102,7 +107,8 @@ func interactionInputSteps(raw json.RawMessage) []json.RawMessage {
 	return steps
 }
 
-// handleInteractionGet 返回已保存的交互，include_input 时在步骤前加入请求输入，stream 时后台交互从事件记录跟随到结束，其他交互按流式事件重放
+// handleInteractionGet 返回已保存的交互资源
+// include_input 为真时在 steps 前拼入请求输入，stream 为真时后台交互跟随实时事件流，其余按流式事件重放
 func (s *server) handleInteractionGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	record, ok := s.responseStates.Interaction(id)
@@ -157,11 +163,7 @@ func (s *server) handleInteractionDelete(w http.ResponseWriter, r *http.Request)
 // handleInteractionCancel 停止进行中的后台交互并返回保存的交互
 func (s *server) handleInteractionCancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if value, ok := s.background.Load(id); ok {
-		run := value.(backgroundRun)
-		run.cancel()
-		<-run.done
-	}
+	s.stopBackground(id)
 	record, ok := s.responseStates.Interaction(id)
 	if !ok {
 		writeInteractionNotFound(w, id)
@@ -202,8 +204,20 @@ func replayInteraction(w http.ResponseWriter, r *http.Request, object json.RawMe
 			if signature, ok := step["signature"]; ok {
 				events = append(events, interactionEvent{"step.delta", map[string]any{"index": index, "delta": map[string]any{"type": "thought_signature", "signature": signature}}})
 			}
+		case "function_call":
+			start, delta := interactionCallStream(step)
+			events = append(events, interactionEvent{"step.start", map[string]any{"index": index, "step": start}}, interactionEvent{"step.delta", map[string]any{"index": index, "delta": delta}})
 		default:
-			events = append(events, interactionEvent{"step.start", map[string]any{"index": index, "step": step}})
+			if !interactionToolStepKind(kind) {
+				events = append(events, interactionEvent{"step.start", map[string]any{"index": index, "step": step}})
+				break
+			}
+			start, delta := maps.Clone(step), maps.Clone(step)
+			delete(start, "signature")
+			for _, key := range []string{"id", "call_id", "search_type"} {
+				delete(delta, key)
+			}
+			events = append(events, interactionEvent{"step.start", map[string]any{"index": index, "step": start}}, interactionEvent{"step.delta", map[string]any{"index": index, "delta": delta}})
 		}
 		events = append(events, interactionEvent{"step.stop", map[string]any{"index": index}})
 	}
@@ -231,7 +245,6 @@ func replayInteraction(w http.ResponseWriter, r *http.Request, object json.RawMe
 	}
 }
 
-// writeInteractionNotFound 返回交互不存在的 404
 func writeInteractionNotFound(w http.ResponseWriter, id string) {
 	writeGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("interaction %q was not found", id))
 }

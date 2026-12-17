@@ -96,7 +96,7 @@ func TestPairingTokenAccount(t *testing.T) {
 		if token != "" {
 			header.Set("Authorization", "Bearer "+token)
 		}
-		body := `{"label":"a@example.com","locale":"en-US","timezone":"UTC","proxy":"http://127.0.0.1:8080","storage_state":{"cookies":[],"origins":[]},"fingerprint":{"config":{"a":1}}}`
+		body := `{"label":"a@example.com","locale":"en-US","timezone":"UTC","storage_state":{"cookies":[],"origins":[]},"fingerprint":{"config":{"a":1}}}`
 		return serve("POST", "/api/pairing/accounts", body, header).Code
 	}
 	if response := serve("GET", "/api/pairing", "", session); response.Code != http.StatusNotFound {
@@ -128,7 +128,7 @@ func TestPairingTokenAccount(t *testing.T) {
 	if code := upload(second); code != http.StatusCreated {
 		t.Fatalf("新令牌上传 = %d", code)
 	}
-	if len(admin.imported) != 3 || admin.imported[0].Label != "a@example.com" || string(admin.imported[0].Fingerprint) != `{"config":{"a":1}}` || admin.imported[0].Proxy != "http://127.0.0.1:8080" {
+	if len(admin.imported) != 3 || admin.imported[0].Label != "a@example.com" || string(admin.imported[0].Fingerprint) != `{"config":{"a":1}}` {
 		t.Fatalf("导入内容 = %+v", admin.imported)
 	}
 }

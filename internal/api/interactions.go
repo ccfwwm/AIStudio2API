@@ -16,12 +16,30 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// handleInteraction 将公开 Interactions 请求接入规范生成流程
+// handleInteraction 处理 Interactions 创建请求，支持流式、非流式、后台执行及前序交互续接
 func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
+	body, readErr := readRequestBody(r, 1<<20)
 	var request interactionRequest
-	if err := decodeJSON(r, &request); err != nil {
+	if err := decodeJSONBody(body, readErr, &request); err != nil {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
+	}
+	if model, live := s.liveInteractionModel(r.Context(), request.Model); live {
+		s.createLiveInteraction(w, body, model)
+		return
+	}
+	var previous responseHistory
+	if request.PreviousID != "" {
+		var ok bool
+		previous, ok = s.responseStates.Load(request.PreviousID)
+		if !ok || !previous.Interaction {
+			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was not found")
+			return
+		}
+	}
+	request.toolSteps = systemInputToolSteps(request.Input)
+	if steps := slices.Concat(previous.ToolSteps, request.toolSteps); len(steps) > 0 {
+		request.Tools = systemInputTools(request.Tools, steps)
 	}
 	generate, err := request.toGenerateRequest(newID("int"))
 	if err == nil && request.Background && request.Store != nil && !*request.Store {
@@ -34,6 +52,11 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	stores := request.Store == nil || *request.Store
+	if stores {
+		request.inputSteps = interactionInputSteps(request.Input)
+	}
+	request.Input = nil
 	if err := resolveGeminiFileNames(r.Context(), s.service, generate.Contents); err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeGeminiRequestError(w, err)
@@ -54,16 +77,16 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		w, stopKeepalive = s.nonstreamKeepalive(w, r)
 		defer stopKeepalive()
 	}
-	current := cloneResponseContents(generate.Contents)
-	var previous responseHistory
+	var current []aistudio.Content
+	if stores {
+		current = cloneResponseContents(generate.Contents)
+	}
 	if request.PreviousID != "" {
-		var ok bool
-		previous, ok = s.responseStates.Load(request.PreviousID)
-		if !ok || !previous.Interaction {
-			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was not found")
-			return
-		}
 		if previous.Upstream != "" && previous.Agent == generate.Model {
+			if requested := requestedAccount(r); requested != "" && requested != previous.AccountID {
+				writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was created by a different account than X-AIStudio-Account")
+				return
+			}
 			// 同一 agent 续接自己的后台任务时与官网一样只发送新输入并以其上游 interaction 续接，使用创建它的账户
 			generate.PreviousInteractionID, generate.AccountID = previous.Upstream, previous.AccountID
 		} else {
@@ -119,9 +142,10 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = r.WithContext(ctx)
-	events, err := s.service.Generate(ctx, generate)
+	events, err := s.generate(ctx, generate)
+	stream := eventStream{ch: events}
 	if err == nil && request.Stream {
-		events, _, err = awaitStreamStart(ctx, events)
+		stream, _, err = awaitStreamStart(ctx, events)
 	}
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -135,8 +159,8 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.imageMIME() == "image/jpeg" {
-		events = jpegImageEvents(ctx, events)
+	if mimeType := request.imageMIME(); mimeType != "" {
+		stream = eventStream{ch: convertedImageEvents(ctx, stream.channel(ctx), mimeType)}
 	}
 	if request.Background {
 		if request.Stream {
@@ -150,7 +174,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
-		if err := s.streamInteraction(request.stream, r, request, generate, audioExpected, previous, current, created, events); err != nil {
+		if err := s.streamInteractionEvents(request.stream, r, request, generate, audioExpected, previous, current, created, stream); err != nil {
 			writeGeminiRequestError(discardResponseWriter{header: http.Header{}, body: failure}, err)
 		}
 		return
@@ -159,11 +183,11 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		out, err := openStream(w, sseHeartbeat)
 		defer out.stop()
 		if err == nil {
-			_ = s.streamInteraction(out, r, request, generate, audioExpected, previous, current, created, events)
+			_ = s.streamInteractionEvents(out, r, request, generate, audioExpected, previous, current, created, stream)
 		}
 		return
 	}
-	result, err := consumeEvents(ctx, events)
+	result, err := consumeEvents(ctx, stream.ch)
 	if err == nil {
 		err = validateInteractionResult(audioExpected, result)
 	}
@@ -186,7 +210,8 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// endBackgroundInteraction 在后台交互结束时把仍为 in_progress 的记录保存为终态：被取消时为 cancelled，其他情况为 failed；带 webhook_config 时发送终态事件，failure 为后台请求失败时写出的 Gemini 错误
+// endBackgroundInteraction 在后台交互退出时兜底落盘终态，配置 webhook_config 时投递终态事件
+// 仍为 in_progress 的记录在上下文取消时记为 cancelled、其余记为 failed，failure 为失败时写出的 Gemini 错误正文
 func (s *server) endBackgroundInteraction(ctx context.Context, request interactionRequest, generate aistudio.GenerateRequest, previous responseHistory, current []aistudio.Content, created string, failure *bytes.Buffer) {
 	record, ok := s.responseStates.Interaction(generate.ID)
 	if !ok {
@@ -218,19 +243,17 @@ func (w discardResponseWriter) Header() http.Header            { return w.header
 func (w discardResponseWriter) Write(data []byte) (int, error) { return w.body.Write(data) }
 func (w discardResponseWriter) WriteHeader(int)                {}
 
-// jpegImageEvents 将非 JPEG 的图片输出转码为 JPEG
-func jpegImageEvents(ctx context.Context, events <-chan aistudio.Event) <-chan aistudio.Event {
+// convertedImageEvents 将图片输出按 mimeType 转码，SVG 与已匹配格式的原样返回
+func convertedImageEvents(ctx context.Context, events <-chan aistudio.Event, mimeType string) <-chan aistudio.Event {
 	converted := make(chan aistudio.Event)
+	format := outputImageFormat{MIME: mimeType}
 	go func() {
 		defer close(converted)
 		for event := range events {
-			if media := event.InlineData; event.Kind == aistudio.EventMedia && media != nil && strings.HasPrefix(media.MIME, "image/") {
-				converted, err := convertImage(*media)
-				if err != nil {
-					event = aistudio.Event{Kind: aistudio.EventError, Err: err}
-				} else {
-					event.InlineData = &converted
-				}
+			if convertedEvent, err := convertImageEvent(event, format); err != nil {
+				event = aistudio.Event{Kind: aistudio.EventError, Err: err}
+			} else {
+				event = convertedEvent
 			}
 			select {
 			case converted <- event:
@@ -251,7 +274,7 @@ func validateInteractionResult(audioExpected bool, result generationResult) erro
 	return err
 }
 
-// resolveInteractionResults 从完整调用历史补齐函数结果名称
+// resolveInteractionResults 校验函数结果与前序调用匹配，并补齐缺失的函数名
 func resolveInteractionResults(contents []aistudio.Content) error {
 	calls := make(map[string]string)
 	for _, content := range contents {
@@ -284,6 +307,9 @@ func interactionObject(request aistudio.GenerateRequest, previousID string, crea
 	}
 	if previousID != "" {
 		object["previous_interaction_id"] = previousID
+	}
+	if result != nil && result.environmentID != "" {
+		object["environment_id"] = result.environmentID
 	}
 	if result != nil && result.usage != nil {
 		usage := result.usage
@@ -334,7 +360,6 @@ func interactionGroundingToolCount(events []aistudio.Event) []map[string]any {
 	return counts
 }
 
-// interactionModalityTokens 把 Gemini 模态细分转换为 Interactions 的 {modality,tokens}
 func interactionModalityTokens(counts []aistudio.ModalityTokenCount) []map[string]any {
 	items := make([]map[string]any, 0, len(counts))
 	for _, count := range counts {

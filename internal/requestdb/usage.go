@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -29,6 +30,7 @@ type entry struct {
 	account         string
 	channel         string
 	protocol        string
+	apiKey          string
 	state           string
 	status          int
 	requests        int64
@@ -37,22 +39,39 @@ type entry struct {
 	reasoningTokens int64
 	replyTokens     int64
 	totalTokens     int64
-	durationMS      int64
-	firstEventMS    int64
-	firstEvents     int64
-	queueMS         int64
-	duration        counts
-	firstEvent      counts
-	lastTime        int64
+	// long*Tokens 是输入超过长上下文阈值的请求的输入、缓存与输出 token，按长上下文分档计费
+	longInputTokens  int64
+	longCachedTokens int64
+	longOutputTokens int64
+	durationMS       int64
+	firstEventMS     int64
+	firstEvents      int64
+	queueMS          int64
+	duration         counts
+	firstEvent       counts
+	lastTime         int64
+	// searches 是上游响应带有 Google 搜索依据的请求数
+	searches int64
 }
 
-// rowEntry 把一条用量记录转换为汇总条目
+// markLong 在单条请求的输入超过长上下文阈值时把它的全部 token 记入长上下文分档，否则清零
+func (value *entry) markLong() {
+	value.longInputTokens, value.longCachedTokens, value.longOutputTokens = 0, 0, 0
+	if value.inputTokens > pricing.LongContext {
+		value.longInputTokens, value.longCachedTokens, value.longOutputTokens = value.inputTokens, value.cachedTokens, value.reasoningTokens+value.replyTokens
+	}
+}
+
 func rowEntry(row *Row) *entry {
 	value := &entry{
 		time: row.Time.UnixMilli(), model: row.Model, account: row.Account, channel: row.Channel, protocol: row.Protocol,
-		state: row.State, status: row.Status, requests: 1, inputTokens: row.InputTokens, cachedTokens: row.CachedTokens, reasoningTokens: row.ReasoningTokens,
+		apiKey: row.APIKey, state: row.State, status: row.Status, requests: 1, inputTokens: row.InputTokens, cachedTokens: row.CachedTokens, reasoningTokens: row.ReasoningTokens,
 		replyTokens: row.ReplyTokens, totalTokens: row.TotalTokens, durationMS: row.Duration.Milliseconds(),
 		queueMS: row.Queue.Milliseconds(), duration: single(row.Duration.Milliseconds()), lastTime: row.Time.UnixMilli(),
+	}
+	value.markLong()
+	if row.Searched {
+		value.searches = 1
 	}
 	if first := row.FirstEvent.Milliseconds(); first > 0 {
 		value.firstEventMS, value.firstEvents, value.firstEvent = first, 1, single(first)
@@ -67,7 +86,6 @@ func (value *entry) clone() *entry {
 	return &copied
 }
 
-// combine 把同一汇总键的另一条目累加到当前条目
 func (value *entry) combine(other *entry) {
 	value.requests += other.requests
 	value.inputTokens += other.inputTokens
@@ -75,6 +93,9 @@ func (value *entry) combine(other *entry) {
 	value.reasoningTokens += other.reasoningTokens
 	value.replyTokens += other.replyTokens
 	value.totalTokens += other.totalTokens
+	value.longInputTokens += other.longInputTokens
+	value.longCachedTokens += other.longCachedTokens
+	value.longOutputTokens += other.longOutputTokens
 	value.durationMS += other.durationMS
 	value.firstEventMS += other.firstEventMS
 	value.firstEvents += other.firstEvents
@@ -82,9 +103,39 @@ func (value *entry) combine(other *entry) {
 	value.duration = mergeCounts(value.duration, other.duration)
 	value.firstEvent = mergeCounts(value.firstEvent, other.firstEvent)
 	value.lastTime = max(value.lastTime, other.lastTime)
+	value.searches += other.searches
 }
 
-// dimension 返回条目在指定维度上的取值
+func statusText(code int) string {
+	switch code {
+	case 0:
+		return "0"
+	case 200:
+		return "200"
+	case 400:
+		return "400"
+	case 401:
+		return "401"
+	case 403:
+		return "403"
+	case 404:
+		return "404"
+	case 429:
+		return "429"
+	case 499:
+		return "499"
+	case 500:
+		return "500"
+	case 502:
+		return "502"
+	case 503:
+		return "503"
+	case 504:
+		return "504"
+	}
+	return strconv.Itoa(code)
+}
+
 func (value *entry) dimension(name string) string {
 	switch name {
 	case "model":
@@ -95,10 +146,12 @@ func (value *entry) dimension(name string) string {
 		return value.channel
 	case "protocol":
 		return value.protocol
+	case "api_key":
+		return value.apiKey
 	case "state":
 		return value.state
 	case "status":
-		return strconv.Itoa(value.status)
+		return statusText(value.status)
 	}
 	return ""
 }
@@ -122,9 +175,9 @@ type aggregate struct {
 	duration        dense
 	firstEvent      dense
 	lastTime        int64
+	searches        int64
 }
 
-// add 累计一个条目
 func (total *aggregate) add(value *entry) {
 	total.requests += value.requests
 	switch value.state {
@@ -150,14 +203,14 @@ func (total *aggregate) add(value *entry) {
 	total.totalTokens += value.totalTokens
 	total.queueMS += value.queueMS
 	total.lastTime = max(total.lastTime, value.lastTime)
+	total.searches += value.searches
 }
 
-// stats 生成公开的汇总结构
 func (total *aggregate) stats() api.UsageStats {
 	stats := api.UsageStats{
 		Requests: total.requests, Succeeded: total.succeeded, Failed: total.failed, Canceled: total.canceled,
 		RateLimited: total.rateLimited, InputTokens: total.inputTokens, CachedTokens: total.cachedTokens, ReasoningTokens: total.reasoningTokens,
-		ReplyTokens: total.replyTokens, TotalTokens: total.totalTokens,
+		ReplyTokens: total.replyTokens, TotalTokens: total.totalTokens, Searches: total.searches,
 	}
 	if total.succeeded > 0 {
 		stats.Duration = latency(total.durationMS, total.succeeded, &total.duration)
@@ -175,13 +228,11 @@ func (total *aggregate) stats() api.UsageStats {
 	return stats
 }
 
-// latency 由总和、数量与分布计算平均值与分位数
 func latency(sum int64, count int64, distribution *dense) api.UsageLatency {
 	values := distribution.quantiles(0.5, 0.95, 0.99)
 	return api.UsageLatency{AvgMS: float64(sum) / float64(count), P50MS: values[0], P95MS: values[1], P99MS: values[2]}
 }
 
-// source 是统计段的读取来源
 type source int
 
 const (
@@ -190,7 +241,6 @@ const (
 	fromDays
 )
 
-// table 返回来源的表名与时间列
 func (from source) table() (string, string) {
 	switch from {
 	case fromHours:
@@ -201,7 +251,7 @@ func (from source) table() (string, string) {
 	return "requests", "time"
 }
 
-// segment 是从同一来源读取的连续时间段
+// segment 是从同一来源读取的半开时间段 [from, to)（Unix 毫秒）
 type segment struct {
 	from   int64
 	to     int64
@@ -239,7 +289,6 @@ func bucketStarts(from, to time.Time, size time.Duration, location *time.Locatio
 	return starts
 }
 
-// bucketIndex 返回时间所在分桶的下标
 func bucketIndex(starts []int64, at int64) int {
 	return sort.Search(len(starts), func(index int) bool { return starts[index] > at }) - 1
 }
@@ -249,7 +298,6 @@ func sameBucket(starts []int64, from, to int64) bool {
 	return starts == nil || bucketIndex(starts, from) == bucketIndex(starts, to-1)
 }
 
-// appendSegment 追加一段，与前一段同源且相接时合并
 func appendSegment(segments []segment, part segment) []segment {
 	if count := len(segments); count > 0 && segments[count-1].source == part.source && segments[count-1].to == part.from {
 		segments[count-1].to = part.to
@@ -258,27 +306,41 @@ func appendSegment(segments []segment, part segment) []segment {
 	return append(segments, part)
 }
 
-// plan 把 [from, to) 切成连续段：完整落在范围与单个分桶内的服务器本地日读取日汇总，其余部分按 planHours 切分
-func plan(from, to int64, starts []int64) []segment {
+// samePriceWindow 判断 (from, to) 开区间内没有单价切换时刻
+func samePriceWindow(cuts []int64, from, to int64) bool {
+	return !slices.ContainsFunc(cuts, func(cut int64) bool { return cut > from && cut < to })
+}
+
+// priceCuts 返回严格落在开区间 (from, to) 内的单价切换时刻（Unix 毫秒）
+func priceCuts(from, to int64) []int64 {
+	var cuts []int64
+	for _, at := range pricing.Boundaries(time.UnixMilli(from), time.UnixMilli(to)) {
+		cuts = append(cuts, at.UnixMilli())
+	}
+	return cuts
+}
+
+// plan 把 [from, to) 切成连续段：完整落在范围、单个分桶与单个单价区间内的服务器本地日读取日汇总，其余部分按 planHours 切分；cuts 是单价切换时刻
+func plan(from, to int64, starts, cuts []int64) []segment {
 	var segments []segment
 	for start, end := localDay(from); start < to; start, end = localDay(end) {
-		if start >= from && end <= to && sameBucket(starts, start, end) {
+		if start >= from && end <= to && sameBucket(starts, start, end) && samePriceWindow(cuts, start, end) {
 			segments = appendSegment(segments, segment{from: start, to: end, source: fromDays})
 			continue
 		}
-		for _, part := range planHours(max(start, from), min(end, to), starts) {
+		for _, part := range planHours(max(start, from), min(end, to), starts, cuts) {
 			segments = appendSegment(segments, part)
 		}
 	}
 	return segments
 }
 
-// planHours 把 [from, to) 切成连续段：完整落在范围与单个分桶内的整小时读取小时汇总，其余读取原始记录
-func planHours(from, to int64, starts []int64) []segment {
+// planHours 把 [from, to) 切成连续段：完整落在范围、单个分桶与单个单价区间内的整小时读取小时汇总，其余读取原始记录
+func planHours(from, to int64, starts, cuts []int64) []segment {
 	var segments []segment
 	for hour := floorDiv(from, hourMS) * hourMS; hour < to; hour += hourMS {
 		end, part := hour+hourMS, segment{from: max(hour, from), to: min(hour+hourMS, to)}
-		if hour >= from && end <= to && sameBucket(starts, hour, end) {
+		if hour >= from && end <= to && sameBucket(starts, hour, end) && samePriceWindow(cuts, hour, end) {
 			part.source = fromHours
 		}
 		segments = appendSegment(segments, part)
@@ -310,32 +372,36 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	table, column := part.source.table()
 	value := &entry{}
 	if part.source != fromRequests {
-		rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, channel, protocol, state, status, requests,
- input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
- duration_hist, first_event_hist, last_time, cached_tokens FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
+		rows, err := store.db.QueryContext(ctx, `SELECT start, model, account, channel, protocol, api_key, state, status, requests,
+ input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens,
+ long_input_tokens, long_cached_tokens, long_output_tokens, duration_ms, first_event_ms, first_events, queue_ms,
+ duration_hist, first_event_hist, last_time, searches FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
 			return err
 		}
 		var durations, firstEvents []byte
+		var durBuf, firstBuf counts
 		for rows.Next() {
-			if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.state,
-				&value.status, &value.requests, &value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
-				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents, &value.lastTime,
-				&value.cachedTokens); err != nil {
+			if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.apiKey, &value.state,
+				&value.status, &value.requests, &value.inputTokens, &value.cachedTokens, &value.reasoningTokens, &value.replyTokens,
+				&value.totalTokens, &value.longInputTokens, &value.longCachedTokens, &value.longOutputTokens,
+				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
+				&value.lastTime, &value.searches); err != nil {
 				return errors.Join(err, rows.Close())
 			}
-			if value.duration, err = decodeCounts(durations); err != nil {
+			if durBuf, err = decodeCountsInto(durations, durBuf); err != nil {
 				return errors.Join(err, rows.Close())
 			}
-			if value.firstEvent, err = decodeCounts(firstEvents); err != nil {
+			if firstBuf, err = decodeCountsInto(firstEvents, firstBuf); err != nil {
 				return errors.Join(err, rows.Close())
 			}
+			value.duration, value.firstEvent = durBuf, firstBuf
 			visit(value)
 		}
 		return errors.Join(rows.Err(), rows.Close())
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT time, model, account, channel, protocol, state, status,
- duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, cached_tokens
+	rows, err := store.db.QueryContext(ctx, `SELECT time, model, account, channel, protocol, api_key, state, status,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, cached_tokens, search
  FROM requests WHERE time >= ? AND time < ?`+clause, args...)
 	if err != nil {
 		return err
@@ -343,11 +409,12 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	var duration, firstEvent [1]bucketCount
 	value.requests = 1
 	for rows.Next() {
-		if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.state, &value.status,
-			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
-			&value.totalTokens, &value.cachedTokens); err != nil {
+		if err := rows.Scan(&value.time, &value.model, &value.account, &value.channel, &value.protocol, &value.apiKey, &value.state,
+			&value.status, &value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
+			&value.totalTokens, &value.cachedTokens, &value.searches); err != nil {
 			return errors.Join(err, rows.Close())
 		}
+		value.markLong()
 		value.lastTime = value.time
 		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
 		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0
@@ -360,41 +427,47 @@ func (store *Store) scan(ctx context.Context, part segment, filters api.UsageFil
 	return errors.Join(rows.Err(), rows.Close())
 }
 
-// cost 是一段时间内按 API 单价估算的美元费用、各分桶费用与有 token 但没有单价的模型
+// cost 是一段时间内按 API 单价估算的美元费用、各分桶与各 API key 的费用，以及有 token 但没有单价的模型
 type cost struct {
 	total    float64
 	buckets  []float64
+	keys     map[string]float64
 	unpriced map[string]bool
+	priced   map[string]bool
 }
 
-// scanCost 从原始记录逐条按模型单价累加 [from, to) 内符合筛选的费用，starts 非空时同时累加到各分桶
-func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64, filters api.UsageFilters) (cost, error) {
-	clause, filterArgs := filterSQL(filters)
-	rows, err := store.db.QueryContext(ctx, `SELECT time, model, input_tokens, cached_tokens, reasoning_tokens + reply_tokens
- FROM requests WHERE time >= ? AND time < ?`+clause, append([]any{from, to}, filterArgs...)...)
-	if err != nil {
-		return cost{}, err
+// add 按条目的长上下文分档累加估算费用，bucket 不小于 0 时同时累加到该分桶；汇总条目由 plan 保证不跨分桶与单价切换，与逐条请求计价相同
+func (target *cost) add(value *entry, bucket int) {
+	output := value.reasoningTokens + value.replyTokens
+	isPriced, known := target.priced[value.model]
+	if !known {
+		isPriced = pricing.Priced(value.model)
+		if target.priced == nil {
+			target.priced = map[string]bool{}
+		}
+		target.priced[value.model] = isPriced
 	}
-	result := cost{buckets: make([]float64, len(starts)), unpriced: map[string]bool{}}
-	var at, input, cached, output int64
-	var model string
-	for rows.Next() {
-		if err := rows.Scan(&at, &model, &input, &cached, &output); err != nil {
-			return cost{}, errors.Join(err, rows.Close())
+	var amount float64
+	if !isPriced {
+		if value.inputTokens+output > 0 {
+			target.unpriced[value.model] = true
 		}
-		if input+output > 0 && !pricing.Priced(model) {
-			result.unpriced[model] = true
-		}
-		value := pricing.Cost(model, input, cached, output)
-		result.total += value
-		if starts != nil {
-			result.buckets[bucketIndex(starts, at)] += value
+	} else {
+		at := time.UnixMilli(value.time)
+		amount = pricing.TierCost(value.model, at, false, value.inputTokens-value.longInputTokens, value.cachedTokens-value.longCachedTokens, output-value.longOutputTokens)
+		if value.longInputTokens != 0 || value.longCachedTokens != 0 || value.longOutputTokens != 0 {
+			amount += pricing.TierCost(value.model, at, true, value.longInputTokens, value.longCachedTokens, value.longOutputTokens)
 		}
 	}
-	return result, errors.Join(rows.Err(), rows.Close())
+	target.total += amount
+	if target.keys != nil {
+		target.keys[value.apiKey] += amount
+	}
+	if bucket >= 0 {
+		target.buckets[bucket] += amount
+	}
 }
 
-// usageDimensions 是报告分项包含的维度，比筛选维度多出 HTTP 状态码
 var usageDimensions = append(slices.Clone(api.UsageDimensions), "status")
 
 // Usage 返回时间范围内的汇总、上一周期、估算费用、逐桶趋势、堆叠序列、分项与筛选候选
@@ -411,7 +484,6 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 	for _, dimension := range usageDimensions {
 		groups[dimension] = map[string]*aggregate{}
 	}
-	pairs := map[[2]string]*aggregate{}
 	stack := map[string][][2]int64{}
 	add := func(target map[string]*aggregate, key string, value *entry) {
 		if target[key] == nil {
@@ -419,36 +491,54 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 		}
 		target[key].add(value)
 	}
+	byModel := groups["model"]
+	byAccount := groups["account"]
+	byChannel := groups["channel"]
+	byProtocol := groups["protocol"]
+	byAPIKey := groups["api_key"]
+	byState := groups["state"]
+	byStatus := groups["status"]
+	current := cost{buckets: make([]float64, len(starts)), keys: map[string]float64{}, unpriced: map[string]bool{}, priced: map[string]bool{}}
+	lastBucketTime := int64(-1)
+	lastBucketIdx := -1
 	visit := func(value *entry) {
-		index := bucketIndex(starts, value.time)
+		index := lastBucketIdx
+		if value.time != lastBucketTime || index < 0 {
+			index = bucketIndex(starts, value.time)
+			lastBucketTime, lastBucketIdx = value.time, index
+		}
 		totals.add(value)
 		buckets[index].add(value)
-		for _, dimension := range usageDimensions {
-			add(groups[dimension], value.dimension(dimension), value)
-		}
-		if !query.SkipPairs {
-			pair := [2]string{value.account, value.model}
-			if pairs[pair] == nil {
-				pairs[pair] = &aggregate{}
-			}
-			pairs[pair].add(value)
-		}
+		current.add(value, index)
+		add(byModel, value.model, value)
+		add(byAccount, value.account, value)
+		add(byChannel, value.channel, value)
+		add(byProtocol, value.protocol, value)
+		add(byAPIKey, value.apiKey, value)
+		add(byState, value.state, value)
+		add(byStatus, statusText(value.status), value)
 		key := value.dimension(query.Stack)
-		if stack[key] == nil {
-			stack[key] = make([][2]int64, len(starts))
+		series := stack[key]
+		if series == nil {
+			series = make([][2]int64, len(starts))
+			stack[key] = series
 		}
-		stack[key][index][0] += value.requests
-		stack[key][index][1] += value.totalTokens
+		series[index][0] += value.requests
+		series[index][1] += value.totalTokens
 	}
-	segments := plan(from, to, starts)
+	segments := plan(from, to, starts, priceCuts(from, to))
 	for _, part := range segments {
 		if err := store.scan(ctx, part, query.Filters, visit); err != nil {
 			return api.UsageReport{}, err
 		}
 	}
 	previous := &aggregate{}
-	for _, part := range plan(from-(to-from), from, nil) {
-		if err := store.scan(ctx, part, query.Filters, previous.add); err != nil {
+	before := cost{unpriced: map[string]bool{}}
+	for _, part := range plan(from-(to-from), from, nil, priceCuts(from-(to-from), from)) {
+		if err := store.scan(ctx, part, query.Filters, func(value *entry) {
+			previous.add(value)
+			before.add(value, -1)
+		}); err != nil {
 			return api.UsageReport{}, err
 		}
 	}
@@ -456,35 +546,55 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 	if err := store.scan(ctx, segment{from: now.Add(-recentWindow).UnixMilli(), to: now.UnixMilli() + 1}, query.Filters, recent.add); err != nil {
 		return api.UsageReport{}, err
 	}
-	current, err := store.scanCost(ctx, from, to, starts, query.Filters)
+	attempts, err := store.usagePairAttempts(ctx, query)
 	if err != nil {
 		return api.UsageReport{}, err
 	}
-	before, err := store.scanCost(ctx, from-(to-from), from, nil, query.Filters)
-	if err != nil {
-		return api.UsageReport{}, err
+	upstream := map[string]map[string]*api.UsageUpstream{"account": {}, "model": {}}
+	addUpstream := func(dimension, key string, stats api.UsageStats) {
+		total := upstream[dimension][key]
+		if total == nil {
+			total = &api.UsageUpstream{}
+			upstream[dimension][key] = total
+		}
+		total.Calls += stats.Requests
+		total.Succeeded += stats.Succeeded
+		total.Failed += stats.Failed
+		total.Canceled += stats.Canceled
+	}
+	for _, pair := range attempts {
+		addUpstream("account", pair.Account, pair.UsageStats)
+		addUpstream("model", pair.Model, pair.UsageStats)
 	}
 	unpriced := slices.AppendSeq([]string{}, maps.Keys(current.unpriced))
 	slices.Sort(unpriced)
 	report := api.UsageReport{
 		From: query.From.UTC(), To: query.To.UTC(), BucketSeconds: int64(query.Bucket / time.Second), GeneratedAt: now.UTC(),
-		Totals: totals.stats(), Previous: previous.stats(), Cost: current.total, PreviousCost: before.total, UnpricedModels: unpriced, StackBy: query.Stack,
+		Totals: totals.stats(), Previous: previous.stats(), Cost: current.total, PreviousCost: before.total, APIKeyCost: current.keys,
+		UnpricedModels: unpriced, StackBy: query.Stack,
 		Recent:  api.UsageRecent{Minutes: int(recentWindow / time.Minute), Requests: recent.requests, Tokens: recent.totalTokens},
-		Buckets: make([]api.UsageBucket, len(starts)), Groups: map[string][]api.UsageGroup{}, Pairs: []api.UsagePair{},
+		Buckets: make([]api.UsageBucket, len(starts)), Groups: map[string][]api.UsageGroup{},
 	}
 	for index, start := range starts {
 		report.Buckets[index] = api.UsageBucket{At: time.UnixMilli(start).UTC(), Cost: current.buckets[index], UsageStats: buckets[index].stats()}
 	}
 	for _, dimension := range usageDimensions {
 		report.Groups[dimension] = rankGroups(groups[dimension])
+		if dimension == query.Stack {
+			report.Series = stackSeries(report.Groups[dimension], stack, len(starts))
+		}
+		if calls, ok := upstream[dimension]; ok {
+			for index := range report.Groups[dimension] {
+				group := &report.Groups[dimension][index]
+				group.Upstream = cmp.Or(calls[group.Key], &api.UsageUpstream{})
+			}
+			for _, key := range slices.Sorted(maps.Keys(calls)) {
+				if groups[dimension][key] == nil {
+					report.Groups[dimension] = append(report.Groups[dimension], api.UsageGroup{Key: key, Upstream: calls[key]})
+				}
+			}
+		}
 	}
-	for pair, total := range pairs {
-		report.Pairs = append(report.Pairs, api.UsagePair{Account: pair[0], Model: pair[1], UsageStats: total.stats()})
-	}
-	slices.SortFunc(report.Pairs, func(a, b api.UsagePair) int {
-		return cmp.Or(cmp.Compare(b.Requests, a.Requests), strings.Compare(a.Account, b.Account), strings.Compare(a.Model, b.Model))
-	})
-	report.Series = stackSeries(report.Groups[query.Stack], stack, len(starts))
 	var latest sql.NullInt64
 	if err := store.db.QueryRowContext(ctx, `SELECT MAX(time) FROM requests`).Scan(&latest); err != nil {
 		return api.UsageReport{}, err
@@ -503,12 +613,259 @@ func (store *Store) Usage(ctx context.Context, query api.UsageQuery) (api.UsageR
 	}
 	report.Options = map[string][]string{}
 	for _, dimension := range api.UsageDimensions {
-		report.Options[dimension] = slices.Sorted(maps.Keys(groups[dimension]))
+		report.Options[dimension] = optionValues(groups[dimension])
 	}
 	return report, nil
 }
 
-// rankGroups 按请求数降序、取值升序排列维度分项
+// optionValues 返回维度取值的升序列表，没有取值时为空切片，输出 []
+func optionValues[V any](values map[string]V) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	return slices.Sorted(maps.Keys(values))
+}
+
+// UsagePairs 返回时间范围内符合筛选的账户与模型组合汇总，按请求数降序、账户与模型升序排列
+//
+// query.Attempts 为 true 时改为按实际发往上游的生成尝试汇总，并排除 CountTokens 路径
+func (store *Store) UsagePairs(ctx context.Context, query api.UsageQuery) ([]api.UsagePair, error) {
+	if query.Attempts {
+		return store.usagePairAttempts(ctx, query)
+	}
+	totals := map[[2]string]*aggregate{}
+	visit := func(value *entry) {
+		key := [2]string{value.account, value.model}
+		if totals[key] == nil {
+			totals[key] = &aggregate{}
+		}
+		totals[key].add(value)
+	}
+	for _, part := range plan(query.From.UnixMilli(), query.To.UnixMilli(), nil, nil) {
+		if err := store.scan(ctx, part, query.Filters, visit); err != nil {
+			return nil, err
+		}
+	}
+	return sortUsagePairs(totals), nil
+}
+
+// isCountTokensPath 判断请求路径属于只计 token、不消耗生成额度的 CountTokens 入口
+func isCountTokensPath(path string) bool {
+	return strings.HasSuffix(path, ":countTokens") || strings.HasSuffix(path, "/count_tokens") || strings.HasSuffix(path, "/input_tokens")
+}
+
+// finalAttemptRecorded 判断 upstream_calls 为空时，最终归属账户的这次尝试是否已记录在 attempts 中
+func finalAttemptRecorded(account, state, rowErr string, firstEventMS int64, attempts []api.RequestAttempt) bool {
+	if len(attempts) == 0 || (state != "failed" && state != "cancelled") {
+		return false
+	}
+	if firstEventMS == 0 {
+		return true
+	}
+	last := attempts[len(attempts)-1]
+	return last.Account == account && !last.Superseded && last.Error == rowErr
+}
+
+// deriveUpstreamCalls 在 upstream_calls 为空时由 attempts（排除冷却跳过项）与最终归属账户推导实际发往上游的生成调用
+func deriveUpstreamCalls(account, channel, state, rowErr string, status int, firstEventMS int64, attempts []api.RequestAttempt) []api.UpstreamCall {
+	calls := make([]api.UpstreamCall, 0, len(attempts)+1)
+	for _, attempt := range attempts {
+		if attempt.Account == "" || strings.Contains(attempt.Error, "账户已进入冷却") {
+			continue
+		}
+		call := api.UpstreamCall{Account: attempt.Account, Channel: attempt.Channel}
+		if attempt.Superseded {
+			call.State = "cancelled"
+		} else {
+			call.State = "failed"
+			call.RateLimited = strings.Contains(attempt.Error, "HTTP 429")
+		}
+		calls = append(calls, call)
+	}
+	if account != "" && !finalAttemptRecorded(account, state, rowErr, firstEventMS, attempts) {
+		callState := "completed"
+		if state == "failed" || state == "cancelled" {
+			callState = state
+		}
+		calls = append(calls, api.UpstreamCall{Account: account, Channel: channel, State: callState, RateLimited: status == 429})
+	}
+	return calls
+}
+
+// rowUpstreamCalls 返回单条请求实际发往上游的生成调用列表，CountTokens 路径返回 nil
+//
+//   - rawUpstreamCalls 非空时直接解析其 JSON
+//   - rawUpstreamCalls 为空时由 rawAttempts（排除冷却跳过项）与最终归属账户推导
+func rowUpstreamCalls(path, account, channel, state, rowErr string, status int, firstEventMS int64, rawAttempts, rawUpstreamCalls string) ([]api.UpstreamCall, error) {
+	if isCountTokensPath(path) {
+		return nil, nil
+	}
+	if rawUpstreamCalls != "" {
+		if rawUpstreamCalls == "[]" {
+			return nil, nil
+		}
+		var calls []api.UpstreamCall
+		if err := json.Unmarshal([]byte(rawUpstreamCalls), &calls); err != nil {
+			return nil, err
+		}
+		return calls, nil
+	}
+	var attempts []api.RequestAttempt
+	if rawAttempts != "" && rawAttempts != "[]" {
+		if err := json.Unmarshal([]byte(rawAttempts), &attempts); err != nil {
+			return nil, err
+		}
+	}
+	return deriveUpstreamCalls(account, channel, state, rowErr, status, firstEventMS, attempts), nil
+}
+
+// usagePairAttempts 按每次实际发往上游的生成调用汇总账户与模型组合：整日与整小时读取 attempt_days 与 attempt_hours，不足整小时的边缘回落扫描 requests
+func (store *Store) usagePairAttempts(ctx context.Context, query api.UsageQuery) ([]api.UsagePair, error) {
+	totals := map[[2]string]*aggregate{}
+	pairFor := func(account, model string) *aggregate {
+		key := [2]string{account, model}
+		if totals[key] == nil {
+			totals[key] = &aggregate{}
+		}
+		return totals[key]
+	}
+	rollupClause, rollupArgs := filterSQL(query.Filters)
+	var edgeClause string
+	var edgeFilterArgs []any
+	edgePrepared := false
+	accountFilter := query.Filters["account"]
+	channelFilter := query.Filters["channel"]
+	match := func(allowed []string, value string) bool {
+		return len(allowed) == 0 || slices.Contains(allowed, value)
+	}
+	for _, part := range plan(query.From.UnixMilli(), query.To.UnixMilli(), nil, nil) {
+		if part.source != fromRequests {
+			table := "attempt_hours"
+			if part.source == fromDays {
+				table = "attempt_days"
+			}
+			args := append([]any{part.from, part.to}, rollupArgs...)
+			rows, err := store.db.QueryContext(ctx, `SELECT account, model, SUM(requests), SUM(succeeded), SUM(failed), SUM(canceled), SUM(rate_limited),
+ SUM(input_tokens), SUM(cached_tokens), SUM(reasoning_tokens), SUM(reply_tokens), SUM(total_tokens), MAX(last_time)
+ FROM `+table+` WHERE start >= ? AND start < ?`+rollupClause+` GROUP BY account, model`, args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var account, model string
+				var requests, succeeded, failed, canceled, rateLimited int64
+				var inputTokens, cachedTokens, reasoningTokens, replyTokens, totalTokens, lastTime int64
+				if err := rows.Scan(&account, &model, &requests, &succeeded, &failed, &canceled, &rateLimited,
+					&inputTokens, &cachedTokens, &reasoningTokens, &replyTokens, &totalTokens, &lastTime); err != nil {
+					return nil, errors.Join(err, rows.Close())
+				}
+				total := pairFor(account, model)
+				total.requests += requests
+				total.succeeded += succeeded
+				total.failed += failed
+				total.canceled += canceled
+				total.rateLimited += rateLimited
+				total.inputTokens += inputTokens
+				total.cachedTokens += cachedTokens
+				total.reasoningTokens += reasoningTokens
+				total.replyTokens += replyTokens
+				total.totalTokens += totalTokens
+				total.lastTime = max(total.lastTime, lastTime)
+			}
+			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !edgePrepared {
+			sqlFilters := api.UsageFilters{}
+			for _, dimension := range api.UsageDimensions {
+				if dimension == "account" || dimension == "channel" {
+					continue
+				}
+				if values := query.Filters[dimension]; len(values) > 0 {
+					sqlFilters[dimension] = values
+				}
+			}
+			edgeClause, edgeFilterArgs = filterSQL(sqlFilters)
+			edgePrepared = true
+		}
+		args := append([]any{part.from, part.to}, edgeFilterArgs...)
+		rows, err := store.db.QueryContext(ctx, `SELECT time, path, model, account, channel, state, status, first_event_ms, error, attempts, upstream_calls,
+ input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens
+ FROM requests WHERE time >= ? AND time < ?`+edgeClause, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var rowTime, firstEventMS, inputTokens, cachedTokens, reasoningTokens, replyTokens, totalTokens int64
+			var path, model, account, channel, state, rowErr, rawAttempts, rawUpstreamCalls string
+			var status int
+			if err := rows.Scan(&rowTime, &path, &model, &account, &channel, &state, &status, &firstEventMS, &rowErr, &rawAttempts, &rawUpstreamCalls,
+				&inputTokens, &cachedTokens, &reasoningTokens, &replyTokens, &totalTokens); err != nil {
+				return nil, errors.Join(err, rows.Close())
+			}
+			if model == "" {
+				continue
+			}
+			calls, err := rowUpstreamCalls(path, account, channel, state, rowErr, status, firstEventMS, rawAttempts, rawUpstreamCalls)
+			if err != nil {
+				return nil, errors.Join(err, rows.Close())
+			}
+			if len(calls) == 0 {
+				continue
+			}
+			hasFinalAccount := false
+			for _, call := range calls {
+				if call.Account == "" || !match(accountFilter, call.Account) || !match(channelFilter, call.Channel) {
+					continue
+				}
+				if call.Account == account && call.Channel == channel {
+					hasFinalAccount = true
+				}
+				total := pairFor(call.Account, model)
+				total.requests++
+				switch call.State {
+				case "failed":
+					total.failed++
+				case "cancelled":
+					total.canceled++
+				default:
+					total.succeeded++
+				}
+				if call.RateLimited {
+					total.rateLimited++
+				}
+				total.lastTime = max(total.lastTime, rowTime)
+			}
+			if !hasFinalAccount || account == "" || !match(accountFilter, account) || !match(channelFilter, channel) {
+				continue
+			}
+			total := pairFor(account, model)
+			total.inputTokens += inputTokens
+			total.cachedTokens += cachedTokens
+			total.reasoningTokens += reasoningTokens
+			total.replyTokens += replyTokens
+			total.totalTokens += totalTokens
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+	return sortUsagePairs(totals), nil
+}
+
+func sortUsagePairs(totals map[[2]string]*aggregate) []api.UsagePair {
+	pairs := make([]api.UsagePair, 0, len(totals))
+	for key, total := range totals {
+		pairs = append(pairs, api.UsagePair{Account: key[0], Model: key[1], UsageStats: total.stats()})
+	}
+	slices.SortFunc(pairs, func(a, b api.UsagePair) int {
+		return cmp.Or(cmp.Compare(b.Requests, a.Requests), strings.Compare(a.Account, b.Account), strings.Compare(a.Model, b.Model))
+	})
+	return pairs
+}
+
 func rankGroups(values map[string]*aggregate) []api.UsageGroup {
 	groups := make([]api.UsageGroup, 0, len(values))
 	for key, total := range values {
@@ -520,7 +877,6 @@ func rankGroups(values map[string]*aggregate) []api.UsageGroup {
 	return groups
 }
 
-// stackSeries 取请求数最多的取值生成逐桶序列，其余取值合并为其他
 func stackSeries(ranked []api.UsageGroup, values map[string][][2]int64, buckets int) []api.UsageSeries {
 	series := []api.UsageSeries{}
 	for index, group := range ranked {
@@ -570,7 +926,7 @@ func (store *Store) options(ctx context.Context, segments []segment) (map[string
 	}
 	options := map[string][]string{}
 	for dimension, values := range seen {
-		options[dimension] = slices.Sorted(maps.Keys(values))
+		options[dimension] = optionValues(values)
 	}
 	return options, nil
 }

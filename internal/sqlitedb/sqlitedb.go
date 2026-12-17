@@ -4,20 +4,20 @@ package sqlitedb
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mattn/go-sqlite3"
 )
 
-// driverName 是每个连接都设置好收缩、日志与等待参数的 SQLite 驱动名
 const driverName = "sqlite3_aistudio2api"
 
-// connectPragmas 是每个新连接执行的设置，增量收缩须在启用 WAL 之前设置
-const connectPragmas = `PRAGMA auto_vacuum = INCREMENTAL;
-PRAGMA busy_timeout = 10000;
+const connectPragmas = `PRAGMA busy_timeout = 10000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA journal_size_limit = 524288;`
@@ -32,70 +32,157 @@ func init() {
 	}})
 }
 
-// Open 打开或创建数据库，为已有表补上缺少的列、执行 schema 并删除 schema 没有定义的对象，非增量收缩的已有库先整理为增量收缩，最后交还空闲页
-func Open(path string, schema string) (*sql.DB, error) {
-	db, err := sql.Open(driverName, "file:"+filepath.ToSlash(path))
+// Open 打开或创建数据库，每连接缓存最近 statements 条预编译语句，并将库整理为增量收缩模式后同步 schema
+// derived 列出可由其他表重建的衍生表，返回因定义变更而重建为空表的表名列表
+func Open(path string, schema string, statements int, derived ...string) (*sql.DB, []string, error) {
+	db, err := sql.Open(driverName, fmt.Sprintf("file:%s?_stmt_cache_size=%d", filepath.ToSlash(path), statements))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var mode int
-	if err := db.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		return nil, errors.Join(fmt.Errorf("读取收缩模式: %w", err), db.Close())
+	if err := useIncrementalVacuum(db); err != nil {
+		return nil, nil, errors.Join(err, db.Close())
 	}
-	if mode != incrementalVacuum {
-		if _, err := db.Exec(`VACUUM`); err != nil {
-			return nil, errors.Join(fmt.Errorf("整理数据库: %w", err), db.Close())
-		}
+	recreated, err := applySchema(db, schema, derived)
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("同步表结构: %w", err), db.Close())
 	}
-	if err := applySchema(db, schema); err != nil {
-		return nil, errors.Join(fmt.Errorf("同步表结构: %w", err), db.Close())
-	}
-	if err := Reclaim(context.Background(), db); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	return db, nil
+	return db, recreated, nil
 }
 
-// applySchema 为已有表补上 schema 定义而缺少的列，执行 schema，再删除 schema 没有定义的表、索引、视图与触发器
-func applySchema(db *sql.DB, schema string) error {
-	defined, err := sql.Open(driverName, ":memory:")
+func useIncrementalVacuum(db *sql.DB) error {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer defined.Close()
-	defined.SetMaxOpenConns(1)
-	if _, err := defined.Exec(schema); err != nil {
-		return err
+	defer conn.Close()
+	var mode int
+	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return fmt.Errorf("读取收缩模式: %w", err)
 	}
-	want, err := schemaObjects(defined)
-	if err != nil {
-		return err
+	if mode == incrementalVacuum {
+		return nil
 	}
-	have, err := schemaObjects(db)
-	if err != nil {
-		return err
+	if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		return fmt.Errorf("设置收缩模式: %w", err)
 	}
-	for name, kind := range want {
-		if kind == "table" && have[name] == "table" {
-			if err := addMissingColumns(defined, db, name); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := db.Exec(schema); err != nil {
-		return err
-	}
-	for name, kind := range have {
-		if _, ok := want[name]; !ok {
-			if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
-				return err
-			}
-		}
+	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
+		return fmt.Errorf("整理数据库: %w", err)
 	}
 	return nil
 }
 
-// schemaObjects 返回库中除 SQLite 内部对象外的表、索引、视图与触发器的名称与类型
+// schemaFingerprint 返回 schema、derived 与 SQLite schema_version 的 31 位正整数 FNV-1a 指纹，存入 PRAGMA user_version
+func schemaFingerprint(schema string, derived []string, schemaVersion uint32) uint32 {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(schema))
+	if len(derived) > 0 {
+		sorted := slices.Clone(derived)
+		slices.Sort(sorted)
+		for _, name := range sorted {
+			_, _ = hasher.Write([]byte{0})
+			_, _ = hasher.Write([]byte(name))
+		}
+	}
+	var versionBytes [4]byte
+	binary.LittleEndian.PutUint32(versionBytes[:], schemaVersion)
+	_, _ = hasher.Write(versionBytes[:])
+	version := hasher.Sum32() & 0x7fffffff
+	if version == 0 {
+		return 1
+	}
+	return version
+}
+
+// applySchema 比对内存中的目标 schema 与现有库结构：重建定义变更的索引与 derived 表、
+// 为其余表补齐缺失列并删除 schema 外的对象，返回重建为空表的 derived 表名
+// 库内 PRAGMA user_version 与含当前 PRAGMA schema_version 的目标指纹一致且存在用户对象时跳过 :memory: 结构比对
+func applySchema(db *sql.DB, schema string, derived []string) ([]string, error) {
+	var schemaVersion, userVersion uint32
+	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&schemaVersion); err == nil && schemaVersion > 0 {
+		wantVersion := schemaFingerprint(schema, derived, schemaVersion)
+		if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err == nil && userVersion == wantVersion {
+			var objectCount int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'`).Scan(&objectCount); err == nil && objectCount > 0 {
+				return nil, nil
+			}
+		}
+	}
+	defined, err := sql.Open(driverName, ":memory:")
+	if err != nil {
+		return nil, err
+	}
+	defer defined.Close()
+	defined.SetMaxOpenConns(1)
+	if _, err := defined.Exec(schema); err != nil {
+		return nil, err
+	}
+	want, err := schemaObjects(defined)
+	if err != nil {
+		return nil, err
+	}
+	have, err := schemaObjects(db)
+	if err != nil {
+		return nil, err
+	}
+	var recreated []string
+	for name, kind := range want {
+		if have[name] != kind {
+			continue
+		}
+		if kind == "index" || kind == "table" && slices.Contains(derived, name) {
+			changed, err := definitionChanged(defined, db, name)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
+					return nil, err
+				}
+				if kind == "table" {
+					recreated = append(recreated, name)
+				}
+				continue
+			}
+		}
+		if kind == "table" {
+			if err := addMissingColumns(defined, db, name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return nil, err
+	}
+	for name, kind := range have {
+		if _, ok := want[name]; !ok {
+			if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	var finalSchemaVersion uint32
+	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&finalSchemaVersion); err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaFingerprint(schema, derived, finalSchemaVersion))); err != nil {
+		return nil, err
+	}
+	slices.Sort(recreated)
+	return recreated, nil
+}
+
+func definitionChanged(defined *sql.DB, db *sql.DB, name string) (bool, error) {
+	var want, have string
+	if err := defined.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, name).Scan(&want); err != nil {
+		return false, err
+	}
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE name = ?`, name).Scan(&have); err != nil {
+		return false, err
+	}
+	return want != have, nil
+}
+
 func schemaObjects(db *sql.DB) (map[string]string, error) {
 	rows, err := db.Query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
@@ -113,7 +200,6 @@ func schemaObjects(db *sql.DB) (map[string]string, error) {
 	return objects, rows.Err()
 }
 
-// addMissingColumns 按 defined 中同名表的列定义为 db 中的表追加缺少的列
 func addMissingColumns(defined *sql.DB, db *sql.DB, table string) error {
 	existing := make(map[string]bool)
 	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
@@ -165,7 +251,6 @@ func addMissingColumns(defined *sql.DB, db *sql.DB, table string) error {
 	return nil
 }
 
-// quoteIdentifier 返回双引号括起的 SQL 标识符
 func quoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }

@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +37,7 @@ type firstEventSample struct {
 }
 
 // firstEventStats 按模型与通道保存近期原请求的首事件等待，备用请求不计入
+// mu 保护 samples；每键最多保留 firstEventSampleLimit 条，统计时仅计入 firstEventSampleAge 内样本
 type firstEventStats struct {
 	mu      sync.Mutex
 	samples map[firstEventKey][]firstEventSample
@@ -64,7 +64,7 @@ func (stats *firstEventStats) p95(model, channel string, now time.Time) (time.Du
 	return percentile95(waits), len(waits)
 }
 
-// latencies 返回各模型与通道近期样本的 p95，按模型与通道排序
+// latencies 返回各模型与通道近期样本的 p95（P95MS 单位为毫秒），跳过无有效样本项并按模型与通道排序
 func (stats *firstEventStats) latencies(now time.Time) []api.FirstEventLatency {
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
@@ -84,10 +84,15 @@ func (stats *firstEventStats) latencies(now time.Time) []api.FirstEventLatency {
 	return latencies
 }
 
-// seed 从请求账本的近期记录补入原请求样本：被备用请求取代的原请求取其已等时长，其余只含落败备用请求或没有尝试记录的取首事件减排队
+// seed 按时间顺序从请求账本补入原请求首事件样本，跳过启用回复工具的记录
+// 若原请求曾被备用请求取代，取其尝试耗时 DurationMS；
+// 否则仅对首事件 > 0 且无非备用失败尝试的记录，取 FirstEventMS - QueueMS
 func (stats *firstEventStats) seed(records []api.UsageRecord) {
 	slices.SortFunc(records, func(a, b api.UsageRecord) int { return a.Time.Compare(b.Time) })
 	for _, record := range records {
+		if record.ReplyTool {
+			continue
+		}
 		model := strings.TrimPrefix(record.Model, "models/")
 		superseded := slices.IndexFunc(record.Attempts, func(attempt api.RequestAttempt) bool { return attempt.Superseded && !attempt.Hedge })
 		switch {
@@ -100,7 +105,7 @@ func (stats *firstEventStats) seed(records []api.UsageRecord) {
 	}
 }
 
-// recentWaits 返回 firstEventSampleAge 内的样本时长
+// recentWaits 返回距 now 不超过 firstEventSampleAge（含边界）的样本时长
 func recentWaits(samples []firstEventSample, now time.Time) []time.Duration {
 	waits := make([]time.Duration, 0, len(samples))
 	for _, sample := range samples {
@@ -111,7 +116,7 @@ func recentWaits(samples []firstEventSample, now time.Time) []time.Duration {
 	return waits
 }
 
-// percentile95 按最近秩法返回时长的 p95，没有样本时为 0
+// percentile95 按最近秩法返回时长的 p95，无样本时为 0；会原地排序 waits
 func percentile95(waits []time.Duration) time.Duration {
 	if len(waits) == 0 {
 		return 0
@@ -120,10 +125,24 @@ func percentile95(waits []time.Duration) time.Duration {
 	return waits[(len(waits)*95+99)/100-1]
 }
 
+// canHedge 判断请求是否允许在等待首事件超时后发起备用请求，后台任务与助手模型不发起备用请求，回复工具按每次尝试实际是否启用判断
+// 没有设置备用请求模型时，目录能力含 output_continuation 的模型发起备用请求
+func (service *trackedService) canHedge(request aistudio.GenerateRequest, assistant bool, modelID string) bool {
+	policy := service.currentFirstEventPolicy()
+	if request.Background || assistant || !policy.hedgeAuto && policy.hedgeAfter <= 0 {
+		return false
+	}
+	if len(policy.hedgeModels) == 0 {
+		return service.pool.ModelHasCapability(modelID, "output_continuation")
+	}
+	return slices.Contains(policy.hedgeModels, modelID)
+}
+
 // hedgeDelay 返回原请求等待首事件多久后发起备用请求，不发起时第二个返回值为 false
 func (service *trackedService) hedgeDelay(modelID, channel string) (time.Duration, bool) {
-	if !service.hedgeAuto {
-		return service.hedgeAfter, service.hedgeAfter > 0
+	policy := service.currentFirstEventPolicy()
+	if !policy.hedgeAuto {
+		return policy.hedgeAfter, policy.hedgeAfter > 0
 	}
 	p95, samples := service.requests.firstEvents.p95(modelID, channel, time.Now())
 	return p95, samples >= firstEventMinSamples
@@ -139,8 +158,7 @@ func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection
 	}
 	other := primary
 	other.AllowedAccountIDs = nil
-	enabled, _ := service.pool.EnabledAccounts()
-	for _, id := range enabled {
+	for _, id := range service.pool.EnabledAccounts() {
 		if _, tried := attempted[id]; !tried {
 			other.AllowedAccountIDs = append(other.AllowedAccountIDs, id)
 		}
@@ -148,8 +166,9 @@ func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection
 	return []aistudio.AccountSelection{other, same}
 }
 
-// tryHedgeLease 按顺序立即取得备用请求的租约：其他账户只用 Worker 已就绪且没有活动请求的，原账户用其余并发槽位；都没有时返回 nil
-func (service *trackedService) tryHedgeLease(ctx context.Context, selections []aistudio.AccountSelection) (*aistudio.AccountLease, aistudio.AccountSelection) {
+// tryHedgeLease 按顺序立即取得不会启用回复工具的备用请求租约，无合适槽位时返回 nil
+// 其他账户仅用已就绪且空闲的 Worker（WarmReady），原账户可复用同账户其余并发槽位（WarmAvailable）
+func (service *trackedService) tryHedgeLease(ctx context.Context, selections []aistudio.AccountSelection, request aistudio.GenerateRequest, modelID string) (*aistudio.AccountLease, aistudio.AccountSelection) {
 	for _, selection := range selections {
 		if selection.AccountID == "" && len(selection.AllowedAccountIDs) == 0 {
 			continue
@@ -162,12 +181,21 @@ func (service *trackedService) tryHedgeLease(ctx context.Context, selections []a
 		if selection.AccountID != "" {
 			idle = append(slices.Clone(idle), groups.WarmAvailable...)
 		}
-		if len(idle) == 0 {
-			continue
-		}
-		selection.AllowedAccountIDs = idle
-		if lease, _, err := service.pool.TryAcquireFor(ctx, selection); err == nil {
-			return lease, selection
+		for len(idle) > 0 {
+			selection.AllowedAccountIDs = idle
+			lease, _, err := service.pool.TryAcquireFor(ctx, selection)
+			if err != nil {
+				break
+			}
+			if !lease.ReplyToolActive(request, modelID) {
+				return lease, selection
+			}
+			rejectedID := lease.Account().ID
+			_ = lease.Release()
+			if selection.AccountID != "" {
+				break
+			}
+			idle = slices.DeleteFunc(slices.Clone(idle), func(id string) bool { return id == rejectedID })
 		}
 	}
 	return nil, aistudio.AccountSelection{}
@@ -180,7 +208,9 @@ type hedgePlan struct {
 	start      func(*aistudio.AccountLease, aistudio.AccountSelection) *generateAttempt
 }
 
-// awaitFirstEvent 等待原请求的首事件，plan 不为 nil 时到阈值后发起备用请求，先出首事件的一方胜出，全部失败时返回 nil；failed 的第二个参数表示同账户的另一尝试仍在等待首事件
+// awaitFirstEvent 等待原请求首事件，plan 非 nil 时超过阈值发起备用请求，先出首事件者胜出
+// 全局同时在途备用请求受 service.hedges <= hedgeLimit 限制，满额或无空闲租约时按 schedulingRecheck（1s）重试
+// 全部失败时返回 nil；failed 回调的第二参数指示同账户另一尝试是否仍在等待首事件
 func (service *trackedService) awaitFirstEvent(
 	requestCtx context.Context,
 	request aistudio.GenerateRequest,
@@ -209,12 +239,12 @@ func (service *trackedService) awaitFirstEvent(
 			primaryDone = nil
 			check = nil
 			if primary.err == nil {
-				service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), primary.firstAt, primary.firstAt.Sub(primary.startedAt))
+				if !primary.replyTool {
+					service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), primary.firstAt, primary.firstAt.Sub(primary.startedAt))
+				}
 				if hedgeDone != nil {
 					service.supersede(requestCtx, request.ID, hedge, "原请求先返回首事件")
-					service.requests.logRequestProgress(request.ID, primary.accountLabel, "INFO", fmt.Sprintf(
-						"原请求胜出 | 取消备用请求 | 备用账户=%s | 模型=%s", hedge.accountLabel, modelID,
-					))
+					service.requests.logRequestProgress(request.ID, primary.accountLabel, "INFO", "原请求胜出，取消备用请求", "hedge_account", hedge.accountLabel, "model", modelID)
 				}
 				return primary
 			}
@@ -224,12 +254,12 @@ func (service *trackedService) awaitFirstEvent(
 			if hedge.err == nil {
 				waited := time.Since(primary.startedAt)
 				if primaryDone != nil {
-					service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), time.Now(), waited)
+					if !primary.replyTool {
+						service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), time.Now(), waited)
+					}
 					service.supersede(requestCtx, request.ID, primary, "备用请求先返回首事件")
 				}
-				service.requests.logRequestProgress(request.ID, hedge.accountLabel, "INFO", fmt.Sprintf(
-					"备用请求胜出 | 账户=%s | 原请求已等待=%s | 模型=%s", hedge.accountLabel, waited.Round(time.Millisecond), modelID,
-				))
+				service.requests.logRequestProgress(request.ID, hedge.accountLabel, "INFO", "备用请求胜出", "primary_waited", waited, "model", modelID)
 				return hedge
 			}
 			failed(hedge, primaryDone != nil && primary.lease.Account().ID == hedge.lease.Account().ID)
@@ -240,7 +270,7 @@ func (service *trackedService) awaitFirstEvent(
 				check = time.After(schedulingRecheck)
 				continue
 			}
-			lease, selection := service.tryHedgeLease(requestCtx, plan.selections)
+			lease, selection := service.tryHedgeLease(requestCtx, plan.selections, request, modelID)
 			if lease == nil {
 				service.hedges.Add(-1)
 				check = time.After(schedulingRecheck)
@@ -248,16 +278,14 @@ func (service *trackedService) awaitFirstEvent(
 			}
 			hedge = plan.start(lease, selection)
 			hedgeDone = hedge.done
-			service.requests.logRequestProgress(request.ID, hedge.accountLabel, "WARN", fmt.Sprintf(
-				"备用请求发起 | 账户=%s | 原请求已等待=%s | 阈值=%s | 模型=%s",
-				hedge.accountLabel, time.Since(primary.startedAt).Round(time.Millisecond), plan.delay.Round(time.Millisecond), modelID,
-			))
+			service.requests.logRequestProgress(request.ID, hedge.accountLabel, "WARN", "备用请求发起",
+				"primary_waited", time.Since(primary.startedAt), "threshold", plan.delay, "model", modelID)
 		}
 	}
 	return nil
 }
 
-// supersede 取消落败的尝试，在访问日志记为被取代，后台等它结束后清理临时文件并释放租约
+// supersede 取消落败尝试并记入访问日志，后台排空其事件流后清理临时文件并释放租约
 func (service *trackedService) supersede(requestCtx context.Context, requestID string, loser *generateAttempt, reason string) {
 	loser.cancel()
 	api.AddAccessLogAttempt(requestCtx, api.RequestAttempt{
@@ -272,11 +300,11 @@ func (service *trackedService) supersede(requestCtx context.Context, requestID s
 		}
 		if loser.copies != nil {
 			if err := loser.copies.Cleanup(); err != nil {
-				service.requests.log(loser.accountLabel, "WARN", "临时文件清理失败 | 错误="+err.Error())
+				service.requests.log(loser.accountLabel, "WARN", "临时文件清理失败", "error", err)
 			}
 		}
 		if err := loser.lease.Release(); err != nil {
-			service.requests.logRequestProgress(requestID, loser.accountLabel, "WARN", "账户租约释放失败 | 错误="+err.Error())
+			service.requests.logRequestProgress(requestID, loser.accountLabel, "WARN", "账户租约释放失败", "error", err)
 		}
 	}()
 }

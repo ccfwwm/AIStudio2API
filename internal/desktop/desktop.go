@@ -1,18 +1,23 @@
-//go:build desktop
+//go:build desktop && !windows
 
-// Package desktop 以 Wails 窗口与系统托盘承载管理页面
 package desktop
 
 import (
 	"context"
-	_ "embed"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -20,42 +25,16 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/updater"
 )
 
-// appIcon 为 Windows 与 Linux 的窗口图标
+// App 承载桌面应用的窗口、系统托盘与托盘菜单
 //
-//go:embed icons/appicon.png
-var appIcon []byte
-
-// macAppIcon 为 macOS 的 Dock 与对话框图标，按 macOS 图标网格留白，与应用包内的 icons.icns 同源
-//
-//go:embed icons/appicon-mac.png
-var macAppIcon []byte
-
-// trayIcon 为 Windows 与 Linux 托盘图标
-//
-//go:embed icons/tray.png
-var trayIcon []byte
-
-// splashPage 为管理服务就绪前主窗口显示的启动画面
-//
-//go:embed splash.html
-var splashPage string
-
-// trayTemplateIcon 为 macOS 菜单栏模板图标
-//
-//go:embed icons/tray-template.png
-var trayTemplateIcon []byte
-
-// messagePrefix 为管理页面发给桌面壳的消息前缀
-const messagePrefix = "aistudio2api:"
-
-// App 为桌面应用的窗口、托盘与托盘菜单，没有窗口时 window 为 nil，Windows 缺少 WebView2 运行时时 webview 为 false，桌面环境没有系统托盘时 trayed 为 false，tray 为 macOS 的菜单栏图标
+// 除构造后只读的 app 外，其余运行期状态字段均由 mu 保护：
+//   - trayed/tray/menu：无系统托盘时 trayed 为 false；tray 仅 macOS 使用，menu 仅 Linux 自绘菜单使用
+//   - window/busy/closing：无主窗口时 window 为 nil；页面忙碌期间关闭窗口仅隐藏并置 closing，空闲后销毁
 type App struct {
 	app     *application.App
-	webview bool
 	trayed  bool
 	tray    *application.SystemTray
 	window  *application.WebviewWindow
-	open    bool
 	origin  string
 	url     string
 	target  string
@@ -68,28 +47,30 @@ type App struct {
 	menu    *application.WebviewWindow
 	locale  string
 	theme   string
+	dropSeq atomic.Uint64
 }
 
-// HandleUpdateHelper 在更新器辅助进程中完成文件替换并退出，其他进程直接返回
-func HandleUpdateHelper() {
-	updater.HandleHelperMode()
-}
-
-// New 创建桌面应用与托盘，show 为 true 时同时创建主窗口，hideDock 为 true 时 macOS 只显示菜单栏图标、不显示 Dock 图标，WebView 数据写入 webviewDir，stop 在窗口与托盘关闭后、进程退出前执行；已有实例运行时把它的窗口带到前台并结束当前进程
-func New(show, hideDock bool, webviewDir string, stop func()) *App {
+// New 创建桌面应用与系统托盘；若已有实例运行，则唤醒已有窗口并退出当前进程
+//
+//   - show：为 true 时创建主窗口
+//   - hideDock：为 true 时在 macOS 上以 Accessory 模式隐藏 Dock 图标
+//   - webviewDir：仅 Windows 使用的 WebView2 用户数据目录
+//   - stop：窗口与托盘关闭后、进程退出前的收尾回调
+func New(show, hideDock bool, _ string, stop func(urgent bool)) *App {
 	shell := &App{}
 	policy := application.ActivationPolicyRegular
 	if hideDock {
 		policy = application.ActivationPolicyAccessory
 	}
-	icon := appIcon
-	if runtime.GOOS == "darwin" {
-		icon = macAppIcon
+	postStop := func() {
+		if stop != nil {
+			stop(false)
+		}
 	}
 	shell.app = application.New(application.Options{
 		Name:        "AIStudio2API",
 		Description: "AIStudio2API",
-		Icon:        icon,
+		Icon:        platformAppIcon(),
 		Mac: application.MacOptions{
 			ActivationPolicy: policy,
 		},
@@ -98,26 +79,14 @@ func New(show, hideDock bool, webviewDir string, stop func()) *App {
 			ProgramName:                   "aistudio2api",
 		},
 		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID:               "io.github.mag1cfall.aistudio2api",
+			UniqueID:               singleInstanceID,
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) { shell.show() },
 		},
-		Windows: application.WindowsOptions{
-			WebviewUserDataPath:           webviewDir,
-			DisableQuitOnLastWindowClosed: true,
-			WndProcInterceptor:            shell.trayMessage,
-		},
 		RawMessageHandler: shell.handleMessage,
-		PostShutdown:      stop,
+		PostShutdown:      postStop,
 		ErrorHandler:      func(err error) { slog.Error("桌面窗口错误", "error", err) },
 		WarningHandler:    func(message string) { slog.Warn("桌面窗口警告", "message", message) },
 	})
-	if runtime.GOOS == "windows" && shell.app.Env.Info().PlatformInfo["WebView2"] == "" && !(show && installWebView2()) {
-		slog.Warn("没有找到 WebView2 运行时，管理页面在默认浏览器中打开")
-		shell.open = show
-		shell.startTray()
-		return shell
-	}
-	shell.webview = true
 	shell.startTray()
 	if show || !shell.hasTray() {
 		shell.createWindow()
@@ -128,17 +97,24 @@ func New(show, hideDock bool, webviewDir string, stop func()) *App {
 	return shell
 }
 
-// hasTray 返回托盘是否已创建
 func (s *App) hasTray() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.trayed
 }
 
+// windowBackground 返回与管理页面画布同色的窗口背景：亮色主题为 #f6f8fa，其余为启动画面与深色主题的 #0d1117
+func windowBackground(theme string) application.RGBA {
+	if theme == "light" {
+		return application.NewRGB(246, 248, 250)
+	}
+	return application.NewRGB(13, 17, 23)
+}
+
 // createWindow 返回主窗口，没有时以上次销毁前的位置、大小与最大化状态创建
 func (s *App) createWindow() *application.WebviewWindow {
 	s.mu.Lock()
-	window, target, bounds, maxed := s.window, s.target, s.bounds, s.maxed
+	window, target, bounds, maxed, theme := s.window, s.target, s.bounds, s.maxed, s.theme
 	s.mu.Unlock()
 	if window != nil {
 		return window
@@ -152,14 +128,13 @@ func (s *App) createWindow() *application.WebviewWindow {
 		MinHeight:        560,
 		HTML:             splashPage,
 		Frameless:        runtime.GOOS != "darwin",
-		BackgroundColour: application.NewRGB(13, 17, 23),
+		EnableFileDrop:   true,
+		BackgroundColour: windowBackground(theme),
 		Mac: application.MacWindow{
 			TitleBar:                application.MacTitleBarHiddenInset,
 			InvisibleTitleBarHeight: 40,
 		},
 		Linux: application.LinuxWindow{WebviewGpuPolicy: application.WebviewGpuPolicyNever},
-		// WebView2CompositionHosting 让标题栏按钮作为非客户区参与 Windows 命中测试，悬停最大化按钮时系统显示贴靠布局
-		Windows: application.WindowsWindow{WebView2CompositionHosting: true},
 	}
 	if target != "" {
 		options.HTML, options.URL = "", target
@@ -200,6 +175,81 @@ func (s *App) createWindow() *application.WebviewWindow {
 	return window
 }
 
+// handleFileDrop 接收 Wails 运行时经原生 postMessage 转来的拖放文件路径与落点坐标，并在后台分块送回页面
+func (s *App) handleFileDrop(window application.Window, payload string) {
+	wv, ok := window.(*application.WebviewWindow)
+	if !ok {
+		return
+	}
+	var drop struct {
+		X     int      `json:"x"`
+		Y     int      `json:"y"`
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(payload), &drop); err != nil || len(drop.Files) == 0 {
+		return
+	}
+	go s.deliverDroppedFiles(wv, drop.X, drop.Y, drop.Files)
+}
+
+// deliverDroppedFiles 在 macOS 与 Linux 桌面版将用户拖入目标区域的本地文件分块转交给页面已有的 drop 处理，不暴露读取路径的 HTTP 接口
+func (s *App) deliverDroppedFiles(window *application.WebviewWindow, x, y int, paths []string) {
+	s.mu.Lock()
+	active := s.window == window && s.loaded && s.origin != ""
+	s.mu.Unlock()
+	if !active {
+		return
+	}
+	batch := s.dropSeq.Add(1)
+	const chunkSize = 768 * 1024
+	buf := make([]byte, chunkSize)
+	began := false
+	for _, filePath := range paths {
+		info, err := os.Stat(filePath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		file, err := os.Open(filePath)
+		if err != nil {
+			slog.Warn("读取拖入文件失败", "path", filePath, "error", err)
+			continue
+		}
+		if !began {
+			window.ExecJS(fmt.Sprintf("window.__aistudioDropBegin?.(%d,%d,%d)", batch, x, y))
+			began = true
+		}
+		name := filepath.Base(filePath)
+		mimeType := mime.TypeByExtension(filepath.Ext(name))
+		nameJSON, _ := json.Marshal(name)
+		mimeJSON, _ := json.Marshal(mimeType)
+		window.ExecJS(fmt.Sprintf("window.__aistudioDropFile?.(%d,%s,%s)", batch, nameJSON, mimeJSON))
+		readErr := false
+		for {
+			n, rerr := file.Read(buf)
+			if n > 0 {
+				chunkJSON, _ := json.Marshal(base64.StdEncoding.EncodeToString(buf[:n]))
+				window.ExecJS(fmt.Sprintf("window.__aistudioDropChunk?.(%d,%s)", batch, chunkJSON))
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				slog.Warn("读取拖入文件失败", "path", filePath, "error", rerr)
+				readErr = true
+				break
+			}
+		}
+		_ = file.Close()
+		if readErr {
+			window.ExecJS(fmt.Sprintf("window.__aistudioDropAbort?.(%d)", batch))
+			return
+		}
+	}
+	if began {
+		window.ExecJS(fmt.Sprintf("window.__aistudioDropEnd?.(%d)", batch))
+	}
+}
+
 // setBusy 记录页面是否有进行中的工作或未保存的内容，窗口已关闭隐藏且页面空闲时销毁窗口与 WebView
 func (s *App) setBusy(busy bool) {
 	s.mu.Lock()
@@ -222,15 +272,9 @@ func (s *App) setRoute(route string) {
 	s.target = s.origin + pageAddress(address)
 }
 
-// pageAddress 返回带桌面参数的管理页面路径与查询
-func pageAddress(address *url.URL) string {
-	query := address.Query()
-	query.Set("shell", "desktop")
-	query.Set("platform", runtime.GOOS)
-	return (&url.URL{Path: address.Path, RawQuery: query.Encode()}).String()
-}
-
-// Run 运行窗口与托盘，启动画面显示到 start 返回管理页面地址；start 出错时以系统语言显示错误对话框后退出，运行到用户从托盘退出或 ctx 结束
+// Run 启动桌面事件循环，直到用户退出或 ctx 取消
+//
+// start 返回管理页面地址后替换启动画面，出错时以系统语言弹窗提示并退出
 func (s *App) Run(ctx context.Context, start func() (string, error)) error {
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		go func() {
@@ -250,17 +294,8 @@ func (s *App) Run(ctx context.Context, start func() (string, error)) error {
 	return s.app.Run()
 }
 
-// navigate 记录管理页面地址，启动画面已加载时让主窗口显示带桌面参数的管理页面；没有 WebView2 时按启动参数在浏览器中打开
+// navigate 记录管理页面地址，启动画面已加载时让主窗口显示带桌面参数的管理页面
 func (s *App) navigate(pageURL string) {
-	if !s.webview {
-		s.mu.Lock()
-		s.url = pageURL
-		s.mu.Unlock()
-		if s.open {
-			s.openPage()
-		}
-		return
-	}
 	address, _ := url.Parse(pageURL)
 	origin := address.Scheme + "://" + address.Host
 	target := origin + pageAddress(address)
@@ -287,11 +322,7 @@ func (s *App) splashLoaded() {
 // createTray 创建托盘图标与托盘菜单，菜单文字在页面加载前跟随系统语言
 func (s *App) createTray() {
 	tray := s.app.SystemTray.New()
-	if runtime.GOOS == "darwin" {
-		tray.SetTemplateIcon(trayTemplateIcon)
-	} else {
-		tray.SetIcon(trayIcon)
-	}
+	applyTrayIcon(tray)
 	tray.SetTooltip("AIStudio2API")
 	s.attachMenu(tray)
 	s.setLocale(i18n.Console)
@@ -300,7 +331,6 @@ func (s *App) createTray() {
 	s.mu.Unlock()
 }
 
-// toggleAutostart 按系统中的当前设置切换开机自启动，失败时显示错误对话框
 func (s *App) toggleAutostart() {
 	enabled, err := s.autostartEnabled()
 	if err == nil {
@@ -312,7 +342,7 @@ func (s *App) toggleAutostart() {
 	}
 }
 
-// openPage 在默认浏览器中打开管理页面，服务就绪前不做任何事
+// openPage 在默认浏览器中打开管理页面
 func (s *App) openPage() {
 	s.mu.Lock()
 	pageURL := s.url
@@ -325,12 +355,24 @@ func (s *App) openPage() {
 	}
 }
 
-// show 显示、还原并聚焦主窗口，没有窗口时先创建，关闭后仍隐藏保留的窗口取消销毁；没有 WebView2 时在浏览器中打开管理页面
-func (s *App) show() {
-	if !s.webview {
-		s.openPage()
-		return
+// PickPath 以系统对话框选择账户目录，从 start 开始，start 为空时从系统默认位置开始；用户取消时返回空串
+func (s *App) PickPath(start string) (string, error) {
+	dialog := s.app.Dialog.OpenFile().CanChooseDirectories(true).CanChooseFiles(false).CanCreateDirectories(true).SetDirectory(start)
+	s.mu.Lock()
+	window := s.window
+	s.mu.Unlock()
+	if window != nil {
+		dialog.AttachToWindow(window)
 	}
+	path, err := dialog.PromptForSingleSelection()
+	if err != nil && err.Error() == "cancelled by user" {
+		return "", nil
+	}
+	return path, err
+}
+
+// show 显示、还原并聚焦主窗口，没有窗口时先创建，关闭后仍隐藏保留的窗口取消销毁
+func (s *App) show() {
 	window := s.createWindow()
 	s.mu.Lock()
 	s.closing = false
@@ -341,7 +383,7 @@ func (s *App) show() {
 	activateApp()
 }
 
-// handleMessage 处理管理页面经 postMessage 发来的窗口操作、界面语言、配色、Dock 图标、当前路由与是否有未完成的工作
+// handleMessage 分发 WebView 经 postMessage 发来的指令；主窗口除 splash 外校验消息来源与管理页同源
 func (s *App) handleMessage(window application.Window, message string, origin *application.OriginInfo) {
 	command, found := strings.CutPrefix(message, messagePrefix)
 	if !found {
@@ -393,11 +435,12 @@ func (s *App) handleMessage(window application.Window, message string, origin *a
 			s.setRoute(route)
 		} else if link, ok := strings.CutPrefix(command, "open:"); ok && page != "" {
 			s.openExternal(link)
+		} else if payload, ok := strings.CutPrefix(command, "drop:"); ok && page != "" {
+			s.handleFileDrop(window, payload)
 		}
 	}
 }
 
-// openExternal 用系统浏览器打开管理页面中的 http 或 https 链接
 func (s *App) openExternal(link string) {
 	address, err := url.Parse(link)
 	if err != nil || (address.Scheme != "http" && address.Scheme != "https") {
@@ -423,28 +466,12 @@ func (s *App) setLocale(locale string) {
 	}
 }
 
-// labels 返回当前界面语言的托盘菜单文字
 func (s *App) labels() [4]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return trayLabels[s.locale]
 }
 
-// trayLabels 为各界面语言的托盘菜单文字：显示窗口、在浏览器中打开、开机自启动、退出
-var trayLabels = map[string][4]string{
-	"zh-CN": {"显示窗口", "在浏览器中打开", "开机自启动", "退出"},
-	"zh-TW": {"顯示視窗", "在瀏覽器中開啟", "開機自動啟動", "結束"},
-	"en":    {"Show Window", "Open in Browser", "Start at Login", "Quit"},
-	"ja":    {"ウィンドウを表示", "ブラウザで開く", "ログイン時に起動", "終了"},
-	"ko":    {"창 표시", "브라우저에서 열기", "로그인 시 실행", "종료"},
-	"de":    {"Fenster anzeigen", "Im Browser öffnen", "Bei Anmeldung starten", "Beenden"},
-	"fr":    {"Afficher la fenêtre", "Ouvrir dans le navigateur", "Lancer à l’ouverture de session", "Quitter"},
-}
-
-// slot 为 Wails 更新器的唯一更新来源，转交每次安装传入的来源
-var slot = &providerSlot{}
-
-// configure 保证 Wails 更新器只配置一次
 var configure sync.Once
 
 // Install 以 provider 检查、下载、校验并暂存新版本，version 为当前版本号
@@ -471,37 +498,4 @@ func Install(ctx context.Context, version string, provider updater.Provider) err
 // Restart 启动更新器辅助进程并退出桌面应用，辅助进程在当前进程结束后替换文件并启动新版本
 func Restart() error {
 	return application.Get().Updater.Restart(context.Background())
-}
-
-// providerSlot 把调用转交给最近一次设置的更新来源
-type providerSlot struct {
-	mu      sync.Mutex
-	current updater.Provider
-}
-
-// set 设置之后检查与下载使用的更新来源
-func (s *providerSlot) set(provider updater.Provider) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.current = provider
-}
-
-// get 返回当前更新来源
-func (s *providerSlot) get() updater.Provider {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.current
-}
-
-// Name 返回更新来源名称
-func (s *providerSlot) Name() string { return "aistudio2api" }
-
-// Check 转交当前更新来源
-func (s *providerSlot) Check(ctx context.Context, request updater.CheckRequest) (*updater.Release, error) {
-	return s.get().Check(ctx, request)
-}
-
-// Download 转交当前更新来源
-func (s *providerSlot) Download(ctx context.Context, release *updater.Release, dst io.Writer, onProgress func(written, total int64)) error {
-	return s.get().Download(ctx, release, dst, onProgress)
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onDeactivated, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
@@ -9,6 +9,7 @@ import CodeDialog from '../CodeDialog.vue'
 import { submits } from '../run-keys'
 import AudioFooter from './AudioFooter.vue'
 import CopyPromptButton from './CopyPromptButton.vue'
+import CreateVoiceDialog, { type VoiceDialogStart } from './CreateVoiceDialog.vue'
 import MediaLayout from './MediaLayout.vue'
 import SpeechBlockCard from './SpeechBlockCard.vue'
 import SpeechCarouselSection from './SpeechCarouselSection.vue'
@@ -20,6 +21,8 @@ import { useSpeech } from './speech'
 import { speechCode } from './speech-code'
 import { speechTemplates, type SpeechTemplate } from './speech-templates'
 import { speechVoices } from './speech-voices'
+import { useCustomVoices } from './voices'
+import { failureText } from '../request'
 
 const route = useRoute()
 const { t, logText } = useI18n()
@@ -29,45 +32,52 @@ const { state, daikon, multi, openAIMulti, canRun } = speech
 const { playingSample, loadingSample, toggleSample, stopSample } = useSamplePlayer()
 const codeOpen = ref(false)
 const voiceOpen = ref(false)
+const createOpen = ref(false)
+const createStart = ref<VoiceDialogStart>({ view: 'selector' })
+const { loadVoices } = useCustomVoices()
 const voiceSpeaker = ref(0)
 const blockCards = ref<InstanceType<typeof SpeechBlockCard>[]>([])
 const zero = computed(() => state.blocks.length === 0)
-// templates 与 voices 是当前界面语言的示例对话与示例声音
 const templates = computed(speechTemplates)
 const voices = computed(speechVoices)
 
-// sampleIcon 返回试听按钮在加载、播放与停止时的图标
 function sampleIcon(url: string): 'spinner' | 'stop' | 'play' {
   if (loadingSample.value === url) return 'spinner'
   return playingSample.value === url ? 'stop' : 'play'
 }
 
-// openVoice 打开说话人的音色库
+function openCreate(start: VoiceDialogStart): void {
+  stopSample()
+  createStart.value = start
+  createOpen.value = true
+}
+
+function useVoice(id: string): void {
+  speech.useVoice(id)
+  void nextTick(() => blockCards.value[0]!.focus())
+}
+
 function openVoice(speaker: number): void {
   voiceSpeaker.value = speaker
   voiceOpen.value = true
 }
 
-// newDialog 打开空白对话并聚焦第一段台词
 function newDialog(): void {
   stopSample()
   speech.newDialog()
   void nextTick(() => blockCards.value[0]!.focus())
 }
 
-// useTemplate 载入官网示例对话
 function useTemplate(template: SpeechTemplate): void {
   stopSample()
   speech.useTemplate(template)
 }
 
-// addBlock 加入一段台词并聚焦
 function addBlock(): void {
   speech.addBlock()
   void nextTick(() => blockCards.value.at(-1)!.focus())
 }
 
-// onBlockKeydown 按提交键运行
 function onBlockKeydown(event: KeyboardEvent): void {
   if (submits(event)) {
     event.preventDefault()
@@ -75,7 +85,6 @@ function onBlockKeydown(event: KeyboardEvent): void {
   }
 }
 
-// code 按语言生成当前台词与设置的语音示例代码
 function code(language: MediaCodeLanguage): string {
   return speechCode(language, {
     baseURL: window.location.origin,
@@ -92,6 +101,22 @@ watch(
   () => speech.ensureModel(typeof route.query.model === 'string' ? route.query.model : undefined),
   { immediate: true },
 )
+// 管理配置读到本服务 API key 后读取已保存的自定义声音
+watch(
+  () => store.config.value !== null,
+  (ready) => {
+    if (!ready) return
+    loadVoices().catch((error: unknown) => {
+      state.error = failureText(error, t('pg.speechUnreachable'))
+    })
+  },
+  { immediate: true },
+)
+onDeactivated(() => {
+  createOpen.value = false
+  stopSample()
+  speech.stopPreview()
+})
 onUnmounted(() => {
   stopSample()
   speech.stopPreview()
@@ -116,7 +141,7 @@ onUnmounted(() => {
     </template>
 
     <div class="speech-prompt-main" :class="{ 'zero-state': zero }">
-      <div v-if="zero" class="speech-zero-state-container" data-testid="tts-zero-state">
+      <div v-if="zero" class="speech-zero-state-container">
         <div class="hero-header">
           <h1 class="hero-title">{{ t('pg.speechHero') }}</h1>
         </div>
@@ -163,15 +188,21 @@ onUnmounted(() => {
           :previous-label="t('pg.previousVoices')"
           :next-label="t('pg.nextVoices')"
           :action-label="t('pg.createVoice')"
-          :action-unavailable="t('pg.voiceDesignPaid')"
+          @action="openCreate({ view: 'selector' })"
         >
           <div
             v-for="voice in voices"
             :key="voice.id"
-            v-tooltip.below="t('pg.voiceDesignPaid')"
+            role="button"
+            tabindex="0"
             class="voice-card"
-            aria-disabled="true"
             :aria-label="`${voice.title} - ${voice.description}`"
+            @click="
+              openCreate({ view: 'design', name: voice.title, description: voice.description })
+            "
+            @keydown.enter.prevent="
+              openCreate({ view: 'design', name: voice.title, description: voice.description })
+            "
           >
             <div class="top-row">
               <div class="voice-sphere-visual" aria-hidden="true">
@@ -268,7 +299,17 @@ onUnmounted(() => {
       />
     </template>
   </MediaLayout>
-  <VoicePanel v-model:open="voiceOpen" :speaker="voiceSpeaker" />
+  <VoicePanel
+    v-model:open="voiceOpen"
+    :speaker="voiceSpeaker"
+    @create="openCreate({ view: 'selector' })"
+  />
+  <CreateVoiceDialog
+    v-model:open="createOpen"
+    :start="createStart"
+    :model="daikon ? state.settings.model : ''"
+    @use="useVoice"
+  />
   <CodeDialog v-model:open="codeOpen" :options="mediaCodeOptions" :code="code" />
 </template>
 
@@ -330,7 +371,10 @@ onUnmounted(() => {
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: all 0.2s cubic-bezier(0.23, 1, 0.32, 1);
+  transition:
+    border-color 0.2s cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 0.2s cubic-bezier(0.23, 1, 0.32, 1),
+    transform 0.2s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .dialog-example-card:focus-visible {
@@ -406,7 +450,21 @@ onUnmounted(() => {
   padding: 16px;
   border: 1px solid var(--color-v3-outline-var);
   border-radius: 12px;
+  outline: none;
   background: var(--color-v3-surface-container-highest);
+  cursor: pointer;
+  transition:
+    border-color 0.2s cubic-bezier(0.23, 1, 0.32, 1),
+    transform 0.2s cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.voice-card:focus-visible {
+  border-color: var(--color-v3-outline-active);
+}
+
+.voice-card:hover {
+  border-color: var(--color-v3-outline);
+  transform: translateY(-2px);
 }
 
 .top-row {

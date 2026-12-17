@@ -23,7 +23,7 @@ import PaidUsageZeroState, { type Suggestion } from './PaidUsageZeroState.vue'
 import VideoSettings from './VideoSettings.vue'
 import VideoResult from './VideoResult.vue'
 import { readImage } from './api'
-import { useRunningClock } from '../clock'
+import { useRunningClock } from '@/elapsed'
 import { dataURL } from '../protocols'
 import { mediaCodeOptions, videoCode, type MediaCodeLanguage } from './code'
 import { maxReferences, useVideo, type VideoData, type VideoFrame } from './video'
@@ -157,9 +157,6 @@ function code(language: MediaCodeLanguage): string {
     baseURL: window.location.origin,
     prompt: state.draft,
     settings: state.settings,
-    start: state.start,
-    last: state.last,
-    references: state.references,
     aspectRatios: video.aspectRatios.value,
     durations: video.durations.value.map((item) => item.value),
     resolutions: video.resolutions.value.map((item) => item.value),

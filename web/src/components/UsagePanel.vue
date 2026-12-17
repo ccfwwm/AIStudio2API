@@ -2,14 +2,25 @@
 import { computed, onActivated, onDeactivated, provide, ref, shallowRef, watch } from 'vue'
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
-import type { Model, UsageDimension, UsageReport, UsageStats } from '@/types'
+import type {
+  Account,
+  Cooldown,
+  Model,
+  UsageDimension,
+  UsagePair,
+  UsageReport,
+  UsageStats,
+} from '@/types'
 import UiIcon from './UiIcon.vue'
-import UiSelect from './UiSelect.vue'
+import UiSelect, { keepSelected } from './UiSelect.vue'
 import FilterMenu from './FilterMenu.vue'
+import ApiKeyUsage from './usage/ApiKeyUsage.vue'
 import KpiCard from './usage/KpiCard.vue'
+import QuotaOverview from './usage/QuotaOverview.vue'
 import RangePicker from './usage/RangePicker.vue'
 import RankingTable from './usage/RankingTable.vue'
 import RecordsTable from './usage/RecordsTable.vue'
+import RefreshButton from './usage/RefreshButton.vue'
 import UsageCharts from './usage/UsageCharts.vue'
 import { usageClock, useUsageFormat } from './usage/format'
 import { readPreference, writePreference } from '@/preference'
@@ -23,9 +34,9 @@ import {
   type RangePreset,
 } from './usage/model'
 
-const props = defineProps<{ models: Model[] }>()
+const props = defineProps<{ models: Model[]; accounts: Account[]; cooldowns: Cooldown[] }>()
 const { t, errorText } = useI18n()
-const { compact, integer, usd, percent, duration, dateTime, clock, ago, dimensionLabel } =
+const { compact, integer, usd, decimal, percent, duration, dateTime, dimensionLabel } =
   useUsageFormat()
 const state = useUsageState()
 
@@ -56,9 +67,18 @@ const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 let controller: AbortController | undefined
 let clockTimer: number | undefined
 
-const resolved = computed(() => resolveRange(state, new Date(now.value)))
+// minute 是取整到分钟的时钟，时间范围只显示到分钟
+const minute = computed(() => Math.floor(now.value / 60_000) * 60_000)
+const resolved = computed(() => resolveRange(state, new Date(minute.value)))
 const live = computed(() => liveRange(state.range))
 const hasFilters = computed(() => dimensions.some((item) => (state.filters[item] ?? []).length > 0))
+// apiKeys 表示时间范围内出现过至少两个 API key，此时 API key 才作为维度出现
+const apiKeys = computed(
+  () => (report.value?.options.api_key ?? []).filter((value) => value !== '').length >= 2,
+)
+const shownDimensions = computed(() =>
+  dimensions.filter((item) => item !== 'api_key' || apiKeys.value),
+)
 const scope = computed(() => JSON.stringify([state.range, state.from, state.to, state.filters]))
 
 // baseQuery 在调用时解析时间范围并写入范围与筛选参数，自定义范围无效时返回 null
@@ -73,7 +93,6 @@ function baseQuery(): URLSearchParams | null {
   return query
 }
 
-// load 读取用量报告，新的请求会取消尚未完成的旧请求
 async function load(): Promise<void> {
   const query = baseQuery()
   if (query === null) {
@@ -83,7 +102,6 @@ async function load(): Promise<void> {
   }
   query.set('tz', timezone)
   query.set('stack', state.stack)
-  query.set('pairs', '0')
   controller?.abort()
   const current = new AbortController()
   controller = current
@@ -103,20 +121,13 @@ async function load(): Promise<void> {
   }
 }
 
-// loadPairs 读取当前范围与筛选下一个账户或模型的组合明细，主报告不含组合明细
-async function loadPairs(
-  dimension: 'account' | 'model',
-  key: string,
-): Promise<UsageReport['pairs']> {
+async function loadPairs(dimension: 'account' | 'model', key: string): Promise<UsagePair[]> {
   const query = baseQuery()
   if (query === null) throw new Error(t('usage.rangeInvalid'))
   query.set(dimension, key)
-  query.set('tz', timezone)
-  query.set('stack', state.stack)
-  return (await api.usage(query, new AbortController().signal)).pairs
+  return api.usagePairs(query)
 }
 
-// refresh 立即刷新报告与请求记录
 function refresh(): void {
   void load()
   recordsRefresh.value++
@@ -127,7 +138,11 @@ watch(
   () => void load(),
 )
 
-// tick 每秒更新时钟，到期且页面可见时自动刷新
+// API key 维度消失时按模型堆叠
+watch(apiKeys, (value) => {
+  if (!value && state.stack === 'api_key') state.stack = 'model'
+})
+
 function tick(): void {
   now.value = Date.now()
   if (
@@ -158,12 +173,10 @@ onDeactivated(() => {
   document.removeEventListener('visibilitychange', resume)
 })
 
-// applyRange 应用时间范围选择
 function applyRange(range: RangePreset, from: string, to: string): void {
   Object.assign(state, { range, from, to })
 }
 
-// setFilter 替换一个维度的筛选值
 function setFilter(dimension: UsageDimension, values: string[]): void {
   const filters = { ...state.filters }
   if (values.length === 0) delete filters[dimension]
@@ -171,13 +184,11 @@ function setFilter(dimension: UsageDimension, values: string[]): void {
   state.filters = filters
 }
 
-// addFilter 把取值加入维度筛选
 function addFilter(dimension: UsageDimension, value: string): void {
   const values = state.filters[dimension] ?? []
   if (!values.includes(value)) setFilter(dimension, [...values, value])
 }
 
-// clearFilters 清除全部维度筛选
 function clearFilters(): void {
   state.filters = {}
 }
@@ -188,26 +199,11 @@ const activeChips = computed(() =>
   ),
 )
 
-// refreshTip 是刷新按钮的提示：数据更新时间与账本中最新请求距今多久
-const refreshTip = computed(() => {
-  const latest = report.value?.latest_at
-  return [
-    t('app.refresh'),
-    updatedAt.value > 0 && t('usage.updatedAt').replace('{time}', clock(new Date(updatedAt.value))),
-    latest === undefined
-      ? t('usage.latestNone')
-      : t('usage.latest').replace('{time}', ago(latest, now.value)),
-  ]
-    .filter(Boolean)
-    .join(' · ')
-})
-
-// relative 返回相对变化比例，上一周期为 0 时返回 null
 function relative(current: number, previous: number): number | null {
   return previous > 0 ? (current - previous) / previous : null
 }
 
-// delta 生成相对上一周期的变化标注
+// delta 生成相对上一周期的变化标注，持平时不带方向箭头与加号
 function delta(
   change: number | null,
   text: (value: number) => string,
@@ -216,7 +212,7 @@ function delta(
   | {
       text: string
       tone: 'good' | 'bad' | 'neutral'
-      direction: 'up' | 'down'
+      direction: 'up' | 'down' | null
       help: string
     }
   | undefined {
@@ -226,9 +222,9 @@ function delta(
   const range = `${dateTime(new Date(new Date(value.from).getTime() - span))} – ${dateTime(value.from)}`
   const flat = Math.abs(change) < 0.0005
   return {
-    text: `${change >= 0 ? '+' : '−'}${text(Math.abs(change))}`,
+    text: flat ? text(0) : `${change > 0 ? '+' : '−'}${text(Math.abs(change))}`,
     tone: flat || better === 'none' ? 'neutral' : change > 0 === (better === 'up') ? 'good' : 'bad',
-    direction: change >= 0 ? 'up' : 'down',
+    direction: flat ? null : change > 0 ? 'up' : 'down',
     help: t('usage.vsPrevious').replace('{range}', range),
   }
 }
@@ -282,7 +278,7 @@ const kpis = computed(() => {
       ],
       delta: delta(
         rate === null || previousRate === null ? null : rate - previousRate,
-        (item) => t('usage.points').replace('{value}', (item * 100).toFixed(1)),
+        (item) => t('usage.points').replace('{value}', decimal(item * 100)),
         'up',
       ),
       spark: series((bucket) => {
@@ -372,28 +368,29 @@ const kpis = computed(() => {
 })
 
 const statusOptions = computed(() =>
-  (report.value?.groups.status ?? []).map((group) => group.key).sort(),
+  keepSelected(
+    (report.value?.groups.status ?? []).map((group) => group.key).sort(),
+    state.status,
+    '',
+  ),
 )
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-1 flex-col overflow-auto [scrollbar-gutter:stable]">
+  <section class="relative flex min-h-0 flex-1 flex-col overflow-auto [scrollbar-gutter:stable]">
     <header class="page-x flex flex-wrap items-center gap-3 border-b border-line py-4">
       <div class="min-w-0 flex-1">
         <h2 class="text-xl font-semibold text-white">{{ t('usage.title') }}</h2>
         <p class="mt-1 text-sm text-gray-500">{{ t('usage.description') }}</p>
       </div>
       <div class="flex h-10 items-stretch rounded border border-line text-sm">
-        <button
-          v-tooltip="refreshTip"
-          type="button"
-          class="flex w-10 items-center justify-center text-gray-400 transition hover:bg-raised hover:text-white"
-          :class="live ? 'rounded-l' : 'rounded'"
-          :aria-label="t('app.refresh')"
-          @click="refresh"
-        >
-          <UiIcon name="refresh" :size="15" :class="{ 'animate-spin': loading }" />
-        </button>
+        <RefreshButton
+          :loading="loading"
+          :live="live"
+          :updated-at="updatedAt"
+          :latest-at="report?.latest_at"
+          @refresh="refresh"
+        />
         <UiSelect
           v-if="live"
           :model-value="autoRefresh"
@@ -416,7 +413,7 @@ const statusOptions = computed(() =>
       <RangePicker :range="state.range" :resolved="resolved" @apply="applyRange" />
       <span class="mx-1 hidden h-5 w-px bg-line sm:block" aria-hidden="true"></span>
       <FilterMenu
-        v-for="dimension in dimensions"
+        v-for="dimension in shownDimensions"
         :key="dimension"
         :label="t(`usage.dimension.${dimension}`)"
         :options="filterOptions(dimension)"
@@ -436,7 +433,10 @@ const statusOptions = computed(() =>
         {{ t('usage.filtersClear') }}
       </button>
     </div>
-    <div v-if="activeChips.length > 0" class="page-x flex flex-wrap gap-1.5 pt-3">
+    <div
+      v-if="activeChips.length > 0"
+      class="page-x flex max-h-24 shrink-0 flex-wrap gap-1.5 overflow-y-auto pt-3 [scrollbar-width:thin]"
+    >
       <span
         v-for="chip in activeChips"
         :key="`${chip.dimension}:${chip.value}`"
@@ -509,7 +509,11 @@ const statusOptions = computed(() =>
       </div>
 
       <template v-else-if="report !== null">
-        <div class="space-y-4" :aria-busy="loading">
+        <div
+          class="space-y-4 transition-opacity duration-150"
+          :class="{ 'opacity-50': loading }"
+          :aria-busy="loading"
+        >
           <div
             v-if="report.totals.requests === 0"
             class="flex flex-col items-center justify-center rounded-lg border border-dashed border-line px-6 py-20 text-center"
@@ -552,11 +556,31 @@ const statusOptions = computed(() =>
             <UsageCharts
               :report="report"
               :stack="state.stack"
+              :dimensions="shownDimensions"
               @update:stack="state.stack = $event"
             />
+          </template>
+          <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            <QuotaOverview
+              :class="{ 'xl:col-span-2': !apiKeys || report.totals.requests === 0 }"
+              :accounts="accounts"
+              :cooldowns="cooldowns"
+              :models="models"
+              :refresh-key="recordsRefresh"
+              :quota-day="state.range === 'quotaDay'"
+              @quota-day="applyRange('quotaDay', '', '')"
+            />
+            <ApiKeyUsage
+              v-if="apiKeys && report.totals.requests > 0"
+              :report="report"
+              @filter="addFilter('api_key', $event)"
+            />
+          </div>
+          <template v-if="report.totals.requests > 0">
             <RankingTable
               :report="report"
               :load-pairs="loadPairs"
+              :api-keys="apiKeys"
               @filter="addFilter"
               @status="state.status = $event"
             />
@@ -568,6 +592,7 @@ const statusOptions = computed(() =>
               :total="report.totals.requests"
               :status-options="statusOptions"
               :refresh-key="recordsRefresh"
+              :api-keys="apiKeys"
               @update:status="state.status = $event"
               @update:search="state.search = $event"
             />

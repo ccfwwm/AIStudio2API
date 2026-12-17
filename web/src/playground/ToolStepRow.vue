@@ -13,7 +13,6 @@ defineProps<{
   badge?: string | undefined
 }>()
 
-// onKey 以回车或空格展开与收起
 function onKey(event: KeyboardEvent): void {
   if (event.key !== 'Enter' && event.key !== ' ') return
   event.preventDefault()
@@ -120,8 +119,10 @@ function onKey(event: KeyboardEvent): void {
   opacity: 1;
 }
 
+/* 标题不随摘要收缩，单独超过整行时才截断；22px 为前导图标与间距 */
 .title {
-  flex: 0 1 auto;
+  flex: none;
+  max-width: calc(100% - 22px);
 }
 
 .sep {

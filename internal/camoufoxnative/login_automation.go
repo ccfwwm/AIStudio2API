@@ -97,7 +97,7 @@ func (session *loginSession) autoLogin(ctx context.Context, credentials LoginCre
 			return errors.New("读取 Google 登录页面失败")
 		}
 		if page.Ready {
-			if err := dismissKnownOverlays(ctx, session.client, session.contextID); err != nil && !retryablePageEvaluation(err) {
+			if _, err := dismissKnownOverlays(ctx, session.client, session.contextID); err != nil && !retryablePageEvaluation(err) {
 				return err
 			}
 			return nil
@@ -132,7 +132,7 @@ func (session *loginSession) autoLogin(ctx context.Context, credentials LoginCre
 		}
 
 		if parsed.Hostname() == "aistudio.google.com" {
-			if err := dismissKnownOverlays(ctx, session.client, session.contextID); err != nil && !retryablePageEvaluation(err) {
+			if _, err := dismissKnownOverlays(ctx, session.client, session.contextID); err != nil && !retryablePageEvaluation(err) {
 				return err
 			}
 			if _, err := session.clickLoginText(ctx, `^(i accept|i agree|get started|我同意|开始使用|接受|sign in|登录)$`); err != nil {

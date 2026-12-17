@@ -47,9 +47,21 @@ type mediaTaskResult struct {
 }
 
 func mediaOwner(key string) string { h := sha256.Sum256([]byte(key)); return hex.EncodeToString(h[:]) }
+
+func (s *server) configuredAPIKeys() string {
+	if s.config.APIKeys != nil {
+		return s.config.APIKeys()
+	}
+	if s.config.APIKeyState != nil {
+		keys, _ := s.config.APIKeyState()
+		return keys
+	}
+	return ""
+}
+
 func (s *server) mediaOwner(r *http.Request) string {
 	for _, candidate := range apiKeyCandidates(r) {
-		if slices.Contains(apiKeys(s.config.APIKey), candidate) {
+		if slices.Contains(apiKeys(s.configuredAPIKeys()), candidate) {
 			return mediaOwner(candidate)
 		}
 	}
@@ -57,12 +69,12 @@ func (s *server) mediaOwner(r *http.Request) string {
 }
 
 // StartMediaTasks binds the durable queue to the same tracked generator as the normal APIs.
-func StartMediaTasks(ctx context.Context, service aistudio.Service, key, dir string, objects mediatask.ObjectStore, workers, days int, timeout time.Duration) (*mediatask.Engine, error) {
+func StartMediaTasks(ctx context.Context, service aistudio.Service, key func() string, dir string, objects mediatask.ObjectStore, workers, days int, timeout time.Duration) (*mediatask.Engine, error) {
 	store, err := mediatask.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	s := &server{service: service, config: Config{APIKey: key}}
+	s := &server{service: service, config: Config{APIKeys: key}}
 	engine, err := mediatask.New(ctx, store, objects, s.executeMediaTask, workers, time.Duration(days)*24*time.Hour, timeout)
 	if err != nil {
 		store.Close()
@@ -93,7 +105,7 @@ func (s *server) executeMediaTask(ctx context.Context, t mediatask.Task, payload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return mediatask.Generated{}, err
 	}
-	if keys := apiKeys(s.config.APIKey); len(keys) > 0 {
+	if keys := apiKeys(s.configuredAPIKeys()); len(keys) > 0 {
 		found := false
 		for _, key := range keys {
 			if mediaOwner(key) == t.Owner {
@@ -404,6 +416,15 @@ func mediaImageParts(ctx context.Context, refs []json.RawMessage, video bool) ([
 			role = obj.Role
 			locator = obj.URL
 			if obj.Base64 != "" {
+				raw, err := decodeBase64Bytes([]byte(obj.Base64))
+				if err != nil {
+					return nil, fmt.Errorf("images[%d]: invalid Base64 image", i)
+				}
+				if declared != "" {
+					if err := validateTaskImage(&aistudio.Blob{MIME: canonicalImageMIME(declared), Data: raw}); err != nil {
+						return nil, fmt.Errorf("images[%d]: %w", i, err)
+					}
+				}
 				locator = "data:" + declared + ";base64," + obj.Base64
 			}
 		}

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -22,6 +23,16 @@ var clientToolDeclarations = map[string]aistudio.FunctionDeclaration{
 		Description: "Runs shell commands in the user's environment and returns their output.",
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"commands":{"type":"array","items":{"type":"string"},"description":"Shell commands to run in order"},"timeout_ms":{"type":"integer","description":"The timeout for the commands in milliseconds"},"max_output_length":{"type":"integer","description":"The maximum number of output characters to return"}},"required":["commands"]}`),
 	},
+	"video_metadata": {
+		Name:        "video_metadata",
+		Description: "Returns the duration in seconds, frame rate, size and audio presence of a video in the conversation, identified by its video_id.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"video_id":{"type":"string","description":"The video_id of the video"}},"required":["video_id"]}`),
+	},
+	"video_read": {
+		Name:        "video_read",
+		Description: "Reads an interval of a video in the conversation, identified by its video_id, and returns timestamped frames and audio.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"video_id":{"type":"string","description":"The video_id of the video"},"start_seconds":{"type":"number","description":"The start of the interval in seconds"},"end_seconds":{"type":"number","description":"The end of the interval in seconds"},"modalities":{"type":"array","items":{"type":"string","enum":["frames","audio"]},"description":"The media to read"},"frames":{"type":"object","properties":{"fps":{"type":"number","description":"Frames per second to sample"}},"description":"Frame sampling options"}},"required":["video_id","start_seconds","end_seconds","modalities"]}`),
+	},
 	"apply_patch": {
 		Name:        "apply_patch",
 		Description: "Creates, updates or deletes a file. diff uses the V4A format: for create_file every line of the new file starts with +; for update_file each hunk starts with @@ and every line starts with a space for context, - for a removed line or + for an added line.",
@@ -32,7 +43,8 @@ var clientToolDeclarations = map[string]aistudio.FunctionDeclaration{
 // computerAction 是 computer_call 单个动作的参数 Schema
 const computerAction = `{"type":"object","properties":{"type":{"type":"string","enum":["click","double_click","drag","keypress","move","screenshot","scroll","type","wait"]},"button":{"type":"string","enum":["left","right","wheel","back","forward"]},"x":{"type":"integer"},"y":{"type":"integer"},"path":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}},"keys":{"type":"array","items":{"type":"string"}},"scroll_x":{"type":"integer"},"scroll_y":{"type":"integer"},"text":{"type":"string"}},"required":["type"]}`
 
-// computerToolDeclaration 把 computer_use_preview 与 computer 工具声明为名为 computer 的函数：前者参数为单个动作并在描述中写屏幕尺寸与环境，后者参数为按顺序执行的动作列表
+// computerToolDeclaration 将 computer_use_preview 与 computer 工具声明为名为 computer 的函数
+// computer_use_preview 参数为单个动作并在说明中写入屏幕尺寸与环境；computer 参数为顺序执行的 actions 数组
 func computerToolDeclaration(tool responsesTool) aistudio.FunctionDeclaration {
 	description := "Controls the user's computer with the mouse and keyboard. screenshot captures the screen, click presses button at x and y, double_click double-clicks at x and y, drag holds the left button along path, keypress presses keys together, move moves the mouse to x and y, scroll scrolls by scroll_x and scroll_y at x and y, type types text, wait pauses briefly."
 	if tool.Type == "computer_use_preview" {
@@ -87,7 +99,6 @@ func customToolDeclaration(name string, description string, format json.RawMessa
 	return aistudio.FunctionDeclaration{Name: name, Description: description, Parameters: customToolParameters}
 }
 
-// customToolArguments 把 custom 工具的原始输入包装为函数参数
 func customToolArguments(input string) json.RawMessage {
 	encoded, _ := json.Marshal(map[string]string{"input": input})
 	return encoded
@@ -109,8 +120,7 @@ func functionCallArguments(arguments string) json.RawMessage {
 	if arguments == "" {
 		return json.RawMessage(`{}`)
 	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal([]byte(arguments), &object) == nil && object != nil {
+	if strings.HasPrefix(strings.TrimLeft(arguments, " \t\r\n"), "{") && json.Valid([]byte(arguments)) {
 		return json.RawMessage(arguments)
 	}
 	encoded, _ := json.Marshal(map[string]string{"_raw": arguments})
@@ -129,13 +139,21 @@ func responsesToolKind(tools []responsesTool, name string) string {
 			if tool.Type == name {
 				return tool.Type
 			}
+		case "video_read":
+			if tool.Execution == "client" && (name == "video_read" || name == "video_metadata") {
+				return name
+			}
 		case "computer_use_preview", "computer":
 			if name == "computer" {
 				return tool.Type
 			}
+		case "tool_search":
+			if tool.Execution == "client" && name == clientToolSearch {
+				return "tool_search"
+			}
 		case "namespace":
 			for _, inner := range tool.Tools {
-				if inner.Type == "custom" && tool.Name+"."+inner.Name == name {
+				if inner.Type == "custom" && namespacedName(tool.Name, inner.Name) == name {
 					return "custom"
 				}
 			}
@@ -144,7 +162,7 @@ func responsesToolKind(tools []responsesTool, name string) string {
 	return "function"
 }
 
-// localShellAction 把 local_shell 函数参数补成 exec 动作
+// localShellAction 将 local_shell 函数参数补全为 Responses exec 动作（缺省 env 置空对象）
 func localShellAction(arguments json.RawMessage) map[string]any {
 	action := map[string]any{}
 	_ = json.Unmarshal(arguments, &action)
@@ -162,7 +180,6 @@ func shellAction(arguments json.RawMessage) map[string]any {
 	return action
 }
 
-// localShellArguments 去掉 exec 动作的类型字段作为函数参数
 func localShellArguments(action json.RawMessage) json.RawMessage {
 	values := map[string]json.RawMessage{}
 	_ = json.Unmarshal(action, &values)
@@ -171,7 +188,6 @@ func localShellArguments(action json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-// rawObjectArguments 返回 JSON object 形式的动作或操作，缺失时为空对象
 func rawObjectArguments(raw json.RawMessage) json.RawMessage {
 	if !rawJSONConfigured(raw) {
 		return json.RawMessage(`{}`)
@@ -179,7 +195,6 @@ func rawObjectArguments(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-// chatCustomTool 返回函数名是否属于 Chat custom 工具
 func chatCustomTool(tools []openAITool, name string) bool {
 	for _, tool := range tools {
 		if tool.Type == "custom" && tool.Custom.Name == name {

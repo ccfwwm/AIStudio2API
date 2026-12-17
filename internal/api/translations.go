@@ -45,19 +45,19 @@ func (s *server) handleOpenAITranslation(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	file, header, mimeType, ok := openAIAudioFile(w, r)
+	audio, ok := openAIAudioFile(w, r)
 	if !ok {
 		return
 	}
-	defer file.Close()
+	defer audio.close()
 	timestamps := responseFormat != "json" && responseFormat != "text"
 	config := aistudio.GenerationConfig{}
 	if timestamps {
 		config.TranscriptionConfig = &aistudio.TranscriptionConfig{WordTimestamps: true}
 	}
 	transcript, err := service.Transcribe(r.Context(), aistudio.TranscriptionRequest{
-		ID: newID("translation"), Model: transcribeModel, Name: header.Filename, MIME: mimeType,
-		Size: header.Size, Reader: file, Config: config,
+		ID: newID("translation"), Model: transcribeModel, Name: audio.name, MIME: audio.mime,
+		Size: audio.size, Reader: audio.file, Config: config,
 	})
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -98,23 +98,34 @@ func (s *server) handleOpenAITranslation(w http.ResponseWriter, r *http.Request)
 	if responseFormat == "verbose_json" {
 		result.Usage = transcript.Usage
 	}
-	writeTranscriptionResponse(w, responseFormat, "translate", "english", result, false, wavSeconds(file, header.Size))
+	writeTranscriptionResponse(w, responseFormat, "translate", "english", result, false, wavSeconds(audio.file, audio.size))
 }
 
-// translationModels 返回转录模型与翻译文本模型：model 是转录模型或省略时使用默认文本模型翻译，是其他模型时由默认转录模型转录、该模型翻译
+// translationModels 返回 (转录模型, 翻译文本模型)：
+// model 命中目录中的非转录模型时用默认转录模型转录并由该模型翻译，其余情况由默认文本模型翻译
 func (s *server) translationModels(ctx context.Context, model string) (string, string, error) {
 	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
-	if model == "" {
-		return aistudio.DefaultTranscriptionModel, openAITranslationModel, nil
-	}
 	models, err := s.service.Models(ctx)
 	if err != nil {
 		return "", "", err
 	}
+	if model == "" {
+		return defaultTranscriptionModel(models), openAITranslationModel, nil
+	}
 	if entry, ok := LookupPublicModel(models, model); ok && !entry.Capabilities["transcription_output"] {
-		return aistudio.DefaultTranscriptionModel, entry.ID, nil
+		return defaultTranscriptionModel(models), entry.ID, nil
 	}
 	return model, openAITranslationModel, nil
+}
+
+// defaultTranscriptionModel 返回目录中第一个以 generateContent 转录的模型，没有时为空
+func defaultTranscriptionModel(models []aistudio.Model) string {
+	for _, model := range models {
+		if model.Capabilities["transcription_output"] && slices.Contains(model.Methods, "generateContent") {
+			return model.ID
+		}
+	}
+	return ""
 }
 
 // translateSegments 用文本模型把转录分段逐段译为英文，返回与输入数量和顺序相同的译文
@@ -125,7 +136,7 @@ func (s *server) translateSegments(ctx context.Context, model string, sources []
 		instruction += "Context and style guidance: " + prompt + "\n\n"
 	}
 	schema := fmt.Sprintf(`{"type":"object","properties":{"segments":{"type":"array","items":{"type":"string"},"minItems":%d,"maxItems":%d}},"required":["segments"]}`, len(sources), len(sources))
-	events, err := s.service.Generate(ctx, aistudio.GenerateRequest{
+	events, err := s.generate(ctx, aistudio.GenerateRequest{
 		ID: newID("translation"), Unary: true, Model: model,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: instruction + string(encoded)}}}},
 		Config:   aistudio.GenerationConfig{Temperature: temperature, ResponseMIMEType: "application/json", ResponseSchema: json.RawMessage(schema)},
@@ -140,7 +151,7 @@ func (s *server) translateSegments(ctx context.Context, model string, sources []
 	var output struct {
 		Segments []string `json:"segments"`
 	}
-	if err := json.Unmarshal([]byte(result.text.String()), &output); err != nil || len(output.Segments) != len(sources) {
+	if err := json.Unmarshal(result.text.Bytes(), &output); err != nil || len(output.Segments) != len(sources) {
 		return nil, fmt.Errorf("AI Studio returned %d translated segments for %d transcript segments: %q", len(output.Segments), len(sources), result.text.String())
 	}
 	return output.Segments, nil

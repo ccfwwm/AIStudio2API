@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { api } from '@/api'
 import { useI18n } from '@/i18n'
+import { clearSearchOnEscape } from '@/keyboard'
 import type { UsageRecord } from '@/types'
 import UiIcon from '../UiIcon.vue'
 import UiSelect from '../UiSelect.vue'
@@ -14,6 +15,7 @@ import { latencyTone } from './model'
 type Column =
   | 'model'
   | 'account'
+  | 'api_key'
   | 'channel'
   | 'protocol'
   | 'tokens'
@@ -29,6 +31,8 @@ const props = defineProps<{
   total: number
   statusOptions: string[]
   refreshKey: number
+  // apiKeys 表示提供 API key 列
+  apiKeys: boolean
 }>()
 const emit = defineEmits<{ 'update:status': [value: string]; 'update:search': [value: string] }>()
 
@@ -39,6 +43,7 @@ const pageSizes = [20, 50, 100]
 const allColumns: Column[] = [
   'model',
   'account',
+  'api_key',
   'channel',
   'protocol',
   'tokens',
@@ -49,10 +54,11 @@ const allColumns: Column[] = [
 const columnLabels: Record<Column, () => string> = {
   model: () => t('usage.dimension.model'),
   account: () => t('usage.dimension.account'),
+  api_key: () => t('usage.dimension.api_key'),
   channel: () => t('usage.dimension.channel'),
   protocol: () => t('usage.dimension.protocol'),
   tokens: () => t('usage.tokens'),
-  latency: () => t('usage.duration'),
+  latency: () => `${t('usage.duration')} · ${t('usage.firstEvent')}`,
   queue: () => t('usage.queue'),
   attempts: () => t('usage.attempts'),
 }
@@ -65,9 +71,24 @@ const pageSize = ref(
 const visible = ref<Column[]>(
   readPreference<Column[]>(
     'usage.columns',
-    ['model', 'account', 'channel', 'tokens', 'latency', 'attempts'],
+    ['model', 'account', 'api_key', 'channel', 'tokens', 'latency', 'attempts'],
     (value) => Array.isArray(value) && value.every((item) => allColumns.includes(item as Column)),
   ),
+)
+const columns = computed(() => allColumns.filter((item) => item !== 'api_key' || props.apiKeys))
+const shownColumns = computed(() => columns.value.filter((item) => visible.value.includes(item)))
+// dense 表示显示 API key 列，此时完成时间以外的列收窄内边距、耗时列收窄，宽度让给模型与账户列
+const dense = computed(() => shownColumns.value.includes('api_key'))
+const cellX = computed(() => (dense.value ? 'px-2.5' : 'px-4'))
+// latencyBox 是耗时列文字行与条形的宽度，收窄时文字行至少 6rem、随耗时文字加宽，条形与文字行同宽
+const latencyBox = computed(() =>
+  dense.value ? { text: 'min-w-24', bar: 'w-full' } : { text: 'w-36', bar: 'w-36' },
+)
+// nameWidths 是模型与账户两列分到的剩余宽度，内容区不足 66rem 时模型列多分
+const nameWidths = computed(() =>
+  dense.value
+    ? { model: 'w-3/5 @min-[66rem]:w-1/2', account: 'w-2/5 @min-[66rem]:w-1/2' }
+    : { model: 'w-1/2', account: 'w-1/2' },
 )
 watch(pageSize, (value) => writePreference('usage.pageSize', value))
 watch(visible, (value) => writePreference('usage.columns', value), { deep: true })
@@ -77,15 +98,20 @@ const cursors = ref<(string | undefined)[]>([undefined])
 const page = ref(0)
 const nextCursor = ref<string | undefined>()
 const state = ref<'loading' | 'ready' | 'error'>('loading')
+const loading = ref(false)
 const error = ref('')
 const selected = ref<UsageRecord | null>(null)
 const searchText = ref(props.search)
 let controller: AbortController | undefined
 let searchTimer: number | undefined
+// lastTarget 记录最近一次发起的翻页或筛选目标，失败重试时按同一目标重新请求
+let lastTarget: { page: number; cursors: (string | undefined)[] } = {
+  page: 0,
+  cursors: [undefined],
+}
 
 const filtered = computed(() => props.status !== '' || props.search !== '')
 
-// parameters 在调用时解析时间范围并组合筛选、状态码、关键字与分页参数，范围无效时返回 null
 function parameters(cursor?: string): URLSearchParams | null {
   const query = props.baseQuery()
   if (query === null) return null
@@ -95,18 +121,26 @@ function parameters(cursor?: string): URLSearchParams | null {
   return query
 }
 
-// load 读取当前页，较早发出的请求被取消
-async function load(): Promise<void> {
+// load 读取指定页，请求返回后再更新页码与游标历史；较早发出的请求被取消
+async function load(targetPage = page.value, targetCursors = cursors.value): Promise<void> {
   controller?.abort()
   const current = new AbortController()
   controller = current
-  state.value = items.value.length === 0 ? 'loading' : state.value
+  lastTarget = { page: targetPage, cursors: targetCursors }
+  loading.value = true
+  if (items.value.length === 0) state.value = 'loading'
   error.value = ''
-  const query = parameters(cursors.value[page.value])
-  if (query === null) return
+  const query = parameters(targetCursors[targetPage])
+  if (query === null) {
+    loading.value = false
+    return
+  }
   query.set('limit', String(pageSize.value))
   try {
     const result = await api.usageRecords(query, current.signal)
+    if (current.signal.aborted) return
+    cursors.value = targetCursors
+    page.value = targetPage
     items.value = result.items
     nextCursor.value = result.next_cursor
     state.value = 'ready'
@@ -114,21 +148,24 @@ async function load(): Promise<void> {
     if (current.signal.aborted) return
     error.value = errorText(reason)
     state.value = 'error'
+  } finally {
+    if (controller === current) loading.value = false
   }
 }
 
-// restart 回到第一页重新读取
 function restart(): void {
-  cursors.value = [undefined]
-  page.value = 0
-  void load()
+  void load(0, [undefined])
 }
 
-// move 前后翻页，向后翻页时记录下一页的位置
+// move 前后翻页，请求期间忽略重复点击，返回后再更新页码与游标
 function move(step: 1 | -1): void {
-  if (step === 1) cursors.value = [...cursors.value.slice(0, page.value + 1), nextCursor.value]
-  page.value += step
-  void load()
+  if (loading.value) return
+  const targetPage = page.value + step
+  if (targetPage < 0) return
+  if (step === 1 && nextCursor.value === undefined) return
+  const targetCursors =
+    step === 1 ? [...cursors.value.slice(0, page.value + 1), nextCursor.value] : cursors.value
+  void load(targetPage, targetCursors)
 }
 
 watch(() => [props.scope, props.status, props.search, pageSize.value], restart, { immediate: true })
@@ -151,7 +188,6 @@ onUnmounted(() => {
   window.clearTimeout(searchTimer)
 })
 
-// download 按当前范围与筛选下载 CSV
 function download(): void {
   const query = parameters()
   if (query === null) return
@@ -161,14 +197,13 @@ function download(): void {
   link.click()
 }
 
-// toggleColumn 切换一列的显示
+// toggleColumn 切换列显示并保持 allColumns 的列顺序
 function toggleColumn(column: Column, checked: boolean): void {
   visible.value = checked
     ? allColumns.filter((item) => item === column || visible.value.includes(item))
     : visible.value.filter((item) => item !== column)
 }
 
-// stateClass 返回结果徽标的色调
 function stateClass(record: UsageRecord): string {
   if (record.state === 'failed') return 'bg-red-500/15 text-red-300'
   if (record.state === 'cancelled') return 'bg-gray-500/15 text-gray-300'
@@ -177,7 +212,7 @@ function stateClass(record: UsageRecord): string {
   return 'bg-yellow-500/15 text-yellow-300'
 }
 
-// latencyWidth 把耗时映射到 0 到 100 的条形宽度，3 分钟为满格
+// latencyWidth 把耗时映射到 [4, 100] 的条形百分比宽度，3 分钟满格，下限 4% 保证极短请求仍可见
 function latencyWidth(milliseconds: number): number {
   return Math.min(100, Math.max(4, (milliseconds / 180_000) * 100))
 }
@@ -199,7 +234,7 @@ function latencyWidth(milliseconds: number): number {
           }}
         </p>
       </div>
-      <label class="relative">
+      <label class="relative w-full @md:w-auto">
         <span class="sr-only">{{ t('usage.recordsSearch') }}</span>
         <UiIcon
           name="search"
@@ -210,7 +245,12 @@ function latencyWidth(milliseconds: number): number {
           v-model="searchText"
           type="search"
           :placeholder="t('usage.recordsSearch')"
-          class="w-56 rounded-md border border-line bg-canvas py-1.5 pr-2 pl-7 text-xs text-white focus:border-blue-500 focus:outline-none"
+          class="w-full rounded-md border border-line bg-canvas py-1.5 pr-2 pl-7 text-xs text-white focus:border-blue-500 focus:outline-none @md:w-80"
+          @keydown.esc="
+            clearSearchOnEscape($event, () => {
+              searchText = ''
+            })
+          "
         />
       </label>
       <UiSelect
@@ -220,7 +260,9 @@ function latencyWidth(milliseconds: number): number {
         @update:model-value="emit('update:status', String($event))"
       >
         <option value="">{{ t('usage.recordsAllStatus') }}</option>
-        <option v-for="code in statusOptions" :key="code" :value="code">{{ code }}</option>
+        <option v-for="code in statusOptions" :key="code" :value="code">
+          {{ code }}
+        </option>
       </UiSelect>
       <PopoverRoot>
         <PopoverTrigger
@@ -238,7 +280,7 @@ function latencyWidth(milliseconds: number): number {
             <fieldset>
               <legend class="sr-only">{{ t('usage.columns') }}</legend>
               <label
-                v-for="column in allColumns"
+                v-for="column in columns"
                 :key="column"
                 :for="`${id}-column-${column}`"
                 class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs text-gray-300 hover:bg-raised"
@@ -275,7 +317,7 @@ function latencyWidth(milliseconds: number): number {
       <button
         type="button"
         class="rounded-md border border-red-500/40 px-3 py-1 text-xs hover:bg-red-500/10"
-        @click="load"
+        @click="load(lastTarget.page, lastTarget.cursors)"
       >
         {{ t('usage.retry') }}
       </button>
@@ -295,14 +337,19 @@ function latencyWidth(milliseconds: number): number {
         <table class="w-full text-left text-xs" :aria-labelledby="`${id}-title`">
           <thead class="text-gray-500">
             <tr>
-              <th scope="col" class="px-4 py-2 font-normal">{{ t('usage.time') }}</th>
-              <th scope="col" class="px-4 py-2 font-normal">{{ t('usage.result') }}</th>
+              <th scope="col" class="px-4 py-2 font-normal whitespace-nowrap">
+                {{ t('usage.time') }}
+              </th>
+              <th scope="col" class="py-2 font-normal whitespace-nowrap" :class="cellX">
+                {{ t('usage.result') }}
+              </th>
               <th
-                v-for="column in allColumns.filter((item) => visible.includes(item))"
+                v-for="column in shownColumns"
                 :key="column"
                 scope="col"
-                class="px-4 py-2 font-normal"
+                class="py-2 font-normal whitespace-nowrap"
                 :class="[
+                  cellX,
                   ['tokens', 'queue', 'attempts'].includes(column) ? 'text-right' : '',
                   secondary.includes(column) ? secondaryClass : '',
                 ]"
@@ -311,7 +358,11 @@ function latencyWidth(milliseconds: number): number {
               </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody
+            class="transition-opacity duration-150"
+            :class="{ 'opacity-50': loading }"
+            :aria-busy="loading"
+          >
             <tr
               v-for="record in items"
               :key="record.id"
@@ -329,52 +380,67 @@ function latencyWidth(milliseconds: number): number {
                   {{ dateTime(record.time, true) }}
                 </button>
               </td>
-              <td class="px-4 py-2 whitespace-nowrap">
-                <span class="rounded px-1.5 py-0.5" :class="stateClass(record)">{{
+              <td class="py-2 whitespace-nowrap" :class="cellX">
+                <span class="inline-block rounded px-1.5 py-0.5" :class="stateClass(record)">{{
                   dimensionLabel('state', record.state)
                 }}</span>
                 <span class="ml-1.5 text-gray-500 tabular-nums">{{ record.status }}</span>
               </td>
-              <template
-                v-for="column in allColumns.filter((item) => visible.includes(item))"
-                :key="column"
-              >
-                <td v-if="column === 'model'" class="w-1/2 max-w-0 px-4 py-2">
+              <template v-for="column in shownColumns" :key="column">
+                <td
+                  v-if="column === 'model'"
+                  class="max-w-0 py-2"
+                  :class="[cellX, nameWidths.model]"
+                >
                   <span v-tooltip="record.model" class="block truncate">{{
                     record.model || '—'
                   }}</span>
                 </td>
-                <td v-else-if="column === 'account'" class="w-1/2 max-w-0 px-4 py-2">
+                <td
+                  v-else-if="column === 'account'"
+                  class="max-w-0 py-2"
+                  :class="[cellX, nameWidths.account]"
+                >
                   <span v-tooltip="record.account" class="block truncate">{{
                     record.account || '—'
                   }}</span>
                 </td>
-                <td v-else-if="column === 'channel'" class="px-4 py-2 whitespace-nowrap">
+                <td v-else-if="column === 'api_key'" class="py-2 whitespace-nowrap" :class="cellX">
+                  {{ dimensionLabel('api_key', record.api_key) }}
+                </td>
+                <td v-else-if="column === 'channel'" class="py-2 whitespace-nowrap" :class="cellX">
                   {{ record.channel ? dimensionLabel('channel', record.channel) : '—' }}
                 </td>
                 <td
                   v-else-if="column === 'protocol'"
-                  class="px-4 py-2 whitespace-nowrap"
-                  :class="secondaryClass"
+                  class="py-2 whitespace-nowrap"
+                  :class="[cellX, secondaryClass]"
                 >
                   {{ dimensionLabel('protocol', record.protocol) }}
                 </td>
                 <td
                   v-else-if="column === 'tokens'"
-                  class="px-4 py-2 text-right whitespace-nowrap tabular-nums"
+                  class="py-2 text-right whitespace-nowrap tabular-nums"
+                  :class="cellX"
                 >
                   <div class="text-gray-200">{{ compact(record.total_tokens) }}</div>
                   <div class="text-xs text-gray-500">
-                    {{ compact(record.input_tokens) }} / {{ compact(record.reasoning_tokens) }} /
-                    {{ compact(record.reply_tokens) }}
+                    {{ t('usage.input') }} {{ compact(record.input_tokens) }} ·
+                    {{ t('usage.output') }}
+                    {{ compact(record.reasoning_tokens + record.reply_tokens) }}
                   </div>
                 </td>
-                <td v-else-if="column === 'latency'" class="px-4 py-2">
-                  <div class="flex w-36 items-center justify-between gap-2 tabular-nums">
+                <td v-else-if="column === 'latency'" class="py-2" :class="cellX">
+                  <div
+                    class="flex items-center justify-between gap-2 tabular-nums"
+                    :class="latencyBox.text"
+                  >
                     <span class="text-gray-200">{{ duration(record.duration_ms) }}</span>
-                    <span class="text-xs text-gray-500">{{ duration(record.first_event_ms) }}</span>
+                    <span v-tooltip="t('usage.firstEventHelp')" class="text-xs text-gray-500">{{
+                      duration(record.first_event_ms)
+                    }}</span>
                   </div>
-                  <div class="mt-1 h-1 w-36 rounded-full bg-raised">
+                  <div class="mt-1 h-1 rounded-full bg-raised" :class="latencyBox.bar">
                     <div
                       class="h-1 rounded-full"
                       :class="latencyTone(record.duration_ms, 'duration')"
@@ -384,12 +450,16 @@ function latencyWidth(milliseconds: number): number {
                 </td>
                 <td
                   v-else-if="column === 'queue'"
-                  class="px-4 py-2 text-right tabular-nums"
-                  :class="secondaryClass"
+                  class="py-2 text-right tabular-nums"
+                  :class="[cellX, secondaryClass]"
                 >
                   {{ duration(record.queue_ms) }}
                 </td>
-                <td v-else-if="column === 'attempts'" class="px-4 py-2 text-right tabular-nums">
+                <td
+                  v-else-if="column === 'attempts'"
+                  class="py-2 text-right tabular-nums"
+                  :class="cellX"
+                >
                   <span :class="record.attempts.length > 0 ? 'text-yellow-400' : 'text-gray-600'">{{
                     record.attempts.length
                   }}</span>
@@ -399,7 +469,11 @@ function latencyWidth(milliseconds: number): number {
           </tbody>
         </table>
       </div>
-      <ul class="divide-y divide-line/60 @min-[56rem]:hidden">
+      <ul
+        class="divide-y divide-line/60 transition-opacity duration-150 @min-[56rem]:hidden"
+        :class="{ 'opacity-50': loading }"
+        :aria-busy="loading"
+      >
         <li v-for="record in items" :key="record.id">
           <button
             type="button"
@@ -424,8 +498,12 @@ function latencyWidth(milliseconds: number): number {
               <span v-tooltip.overflow="record.account" class="truncate">{{
                 record.account || '—'
               }}</span>
-              <span class="ml-auto shrink-0">{{ duration(record.duration_ms) }}</span>
-              <span class="shrink-0">{{ compact(record.total_tokens) }}</span>
+              <span class="ml-auto shrink-0"
+                >{{ t('usage.duration') }} {{ duration(record.duration_ms) }}</span
+              >
+              <span class="shrink-0"
+                >{{ t('usage.tokens') }} {{ compact(record.total_tokens) }}</span
+              >
             </div>
           </button>
         </li>
@@ -445,25 +523,25 @@ function latencyWidth(milliseconds: number): number {
           {{ t('usage.pageSize').replace('{count}', String(size)) }}
         </option>
       </UiSelect>
-      <span class="ml-auto tabular-nums">{{
-        t('usage.page').replace('{page}', String(page + 1))
-      }}</span>
-      <button
-        type="button"
-        class="flex items-center gap-1 rounded-md border border-line px-2 py-1 hover:bg-raised disabled:opacity-40"
-        :disabled="page === 0"
-        @click="move(-1)"
-      >
-        <UiIcon name="chevronLeft" :size="12" />{{ t('usage.previousPage') }}
-      </button>
-      <button
-        type="button"
-        class="flex items-center gap-1 rounded-md border border-line px-2 py-1 hover:bg-raised disabled:opacity-40"
-        :disabled="nextCursor === undefined"
-        @click="move(1)"
-      >
-        {{ t('usage.nextPage') }}<UiIcon name="chevronRight" :size="12" />
-      </button>
+      <div class="ml-auto flex items-center gap-2">
+        <span class="tabular-nums">{{ t('usage.page').replace('{page}', String(page + 1)) }}</span>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded-md border border-line px-2 py-1 hover:bg-raised disabled:opacity-40"
+          :disabled="loading || page === 0"
+          @click="move(-1)"
+        >
+          <UiIcon name="chevronLeft" :size="12" />{{ t('usage.previousPage') }}
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded-md border border-line px-2 py-1 hover:bg-raised disabled:opacity-40"
+          :disabled="loading || nextCursor === undefined"
+          @click="move(1)"
+        >
+          {{ t('usage.nextPage') }}<UiIcon name="chevronRight" :size="12" />
+        </button>
+      </div>
     </footer>
     <RecordDrawer :record="selected" @close="selected = null" />
   </section>

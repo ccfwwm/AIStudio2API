@@ -1,10 +1,19 @@
+<script lang="ts">
+// ChatSession 与 ComparePane 是独立分块中的对话区与对比窗格，分块载入前为空，各页面实例共用
+const ChatSession = shallowRef<(typeof import('./ChatSession.vue'))['default']>()
+const ComparePane = shallowRef<(typeof import('./ComparePane.vue'))['default']>()
+function loadPanes(): void {
+  void import('./ChatSession.vue').then((module) => (ChatSession.value = module.default))
+  void import('./ComparePane.vue').then((module) => (ComparePane.value = module.default))
+}
+</script>
+
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
-import ChatSession from './ChatSession.vue'
-import ComparePane from './ComparePane.vue'
+import { scheduleIdle } from '@/warmup'
 import PlaygroundToolbar from './PlaygroundToolbar.vue'
 import PromptBox from './PromptBox.vue'
 import RunSettings from './RunSettings.vue'
@@ -20,7 +29,6 @@ import type { SavedPrompt } from '@/types'
 defineOptions({ name: 'PlaygroundPage' })
 
 const props = defineProps<{ prompt?: SavedPrompt<PromptData> | undefined }>()
-// emit 的 retry 请求重新打开读取失败的已保存会话
 const emit = defineEmits<{ retry: [] }>()
 
 const route = useRoute()
@@ -29,10 +37,25 @@ const { t } = useI18n()
 const store = useConsole()
 const playground = usePlayground()
 const { session } = playground
-const { panes, comparing, toggleRaw } = useCompare()
+const { panes, comparing, toggleRaw, flush } = useCompare()
+
+// 有对话或对比要显示时立即载入分块，否则在页面挂载后的空闲时间预先载入
+watch(
+  () => comparing.value || session.turns.length > 0,
+  (needed) => {
+    if (needed) loadPanes()
+  },
+  { immediate: true },
+)
+let panesTimer = 0
+let cancelPanesIdle: (() => void) | undefined
+onMounted(() => {
+  panesTimer = window.setTimeout(() => {
+    cancelPanesIdle = scheduleIdle(loadPanes, 1500)
+  }, 1500)
+})
 
 const promptBox = ref<InstanceType<typeof PromptBox>>()
-// narrow 与 settingsOpen 是运行设置面板的状态，/ 聚焦输入框，Shift+R 切换原始模式
 const { narrow, settingsOpen } = useRunSettingsPanel(
   () => {
     promptBox.value!.focus()
@@ -46,7 +69,6 @@ const { narrow, settingsOpen } = useRunSettingsPanel(
   },
 )
 
-// useStarter 用空态示例填写输入框并聚焦
 function useStarter(item: ZeroStarter): void {
   promptBox.value!.focus()
   void playground.applyStarter(item)
@@ -75,12 +97,15 @@ watch(
   () => playground.ensureModel(),
   { immediate: true },
 )
+// 地址中的模型为目录别名时与官网一样把地址改写为目录中的模型名
 watch(
   () => [route.query.model, store.models.value] as const,
   ([id, models]) => {
     if (typeof id !== 'string' || route.params.id !== undefined || session.turns.length > 0) return
     const model = models.find((model) => modelMatches(model, id) && isChatModel(model))
-    if (model !== undefined && session.settings.model !== model.id) playground.selectModel(model.id)
+    if (model === undefined) return
+    if (model.id !== id) void router.replace({ query: { ...route.query, model: model.id } })
+    if (session.settings.model !== model.id) playground.selectModel(model.id)
   },
   { immediate: true },
 )
@@ -98,12 +123,27 @@ watch(
   },
   { immediate: true },
 )
-watch(
-  () => session.id,
-  (id) => {
-    if (id !== null && route.params.id !== id) void router.replace(`/prompts/${id}`)
-  },
-)
+// active 表示试用页正在显示，管理端显示期间保存得到的对话 ID 留到回到试用页时写入地址
+let active = true
+function syncRoute(): void {
+  if (active && session.id !== null && route.params.id !== session.id)
+    void router.replace(`/prompts/${session.id}`)
+}
+watch(() => session.id, syncRoute)
+
+onActivated(() => {
+  active = true
+  syncRoute()
+})
+onDeactivated(() => {
+  active = false
+  flush()
+})
+onBeforeUnmount(() => {
+  window.clearTimeout(panesTimer)
+  cancelPanesIdle?.()
+  flush()
+})
 
 // newChat 与官网一致打开保留当前系统指令的新对话
 function newChat(): void {
@@ -122,11 +162,19 @@ function newChat(): void {
         @toggle-settings="settingsOpen = !settingsOpen"
       />
       <div v-if="comparing" class="chat-container">
-        <ComparePane v-for="(pane, index) in panes" :key="index" :pane="pane" :index="index" />
+        <template v-if="ComparePane">
+          <component
+            :is="ComparePane"
+            v-for="(pane, index) in panes"
+            :key="index"
+            :pane="pane"
+            :index="index"
+          />
+        </template>
       </div>
       <div v-else class="chat-area">
         <div
-          v-if="session.loading"
+          v-if="session.loading || store.loading.models"
           class="chat-loading"
           role="status"
           :aria-label="t('common.loading')"
@@ -136,6 +184,13 @@ function newChat(): void {
         <div v-else-if="session.loadError === 'not_found'" class="load-error">
           <h2>{{ t('pg.notFoundTitle') }}</h2>
           <p>{{ t('pg.notFoundBody') }}</p>
+          <button type="button" ms-button class="ms-button-primary" @click="newChat">
+            {{ t('pg.newChat') }}
+          </button>
+        </div>
+        <div v-else-if="session.loadError === 'not_chat'" class="load-error">
+          <h2>{{ t('pg.loadFailedTitle') }}</h2>
+          <p>{{ t('pg.notChatBody') }}</p>
           <button type="button" ms-button class="ms-button-primary" @click="newChat">
             {{ t('pg.newChat') }}
           </button>
@@ -153,7 +208,7 @@ function newChat(): void {
           </div>
         </div>
         <ZeroState v-else-if="session.turns.length === 0" @starter="useStarter" />
-        <ChatSession v-else />
+        <component :is="ChatSession" v-else-if="ChatSession" />
       </div>
       <PromptBox ref="promptBox" />
     </div>

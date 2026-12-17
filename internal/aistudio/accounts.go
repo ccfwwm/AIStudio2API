@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"math"
 	"net/http"
 	"net/mail"
 	"os"
 	"os/user"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -24,6 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	appconfig "github.com/Mag1cFall/AIStudio2API/internal/config"
@@ -33,13 +36,12 @@ import (
 
 const (
 	accountConfigName = "account.json"
-	storageStateName  = "storage-state.json"
+	StorageStateName  = "storage-state.json"
 	runtimeStateName  = "runtime-state.json"
 	catalogCacheName  = "catalog.json"
 	globalCooldownKey = "*"
 	externalLeasePoll = 100 * time.Millisecond
 	runtimeLockPoll   = 25 * time.Millisecond
-	runtimeLockLimit  = 2 * time.Second
 )
 
 // AccountState 表示账户当前是否可调度
@@ -54,6 +56,8 @@ const (
 	AccountCooldown AccountState = "cooldown"
 	// AccountAuthRequired 表示账户需要重新登录
 	AccountAuthRequired AccountState = "auth_required"
+	// AccountRestricted 表示 Google 拒绝该账户使用 AI Studio
+	AccountRestricted AccountState = "restricted"
 	// AccountUnavailable 表示账户初始化或运行失败
 	AccountUnavailable AccountState = "unavailable"
 	// AccountDisabled 表示账户已停用
@@ -71,6 +75,8 @@ var (
 	errNoAccounts = fmt.Errorf("%w：在管理页面账户页添加账户", ErrNoEligibleAccount)
 	// ErrAccountNotFound 表示稳定账户 ID 不存在
 	ErrAccountNotFound = errors.New("账户不存在")
+	// ErrAccountExists 表示同一邮箱的账户目录已存在
+	ErrAccountExists = errors.New("账户已存在")
 	// ErrAccountLeased 表示账户当前存在进程内或跨进程租约
 	ErrAccountLeased = errors.New("账户正在使用")
 	// ErrAccountCoolingDown 表示租约账户在请求发出前进入冷却
@@ -78,6 +84,21 @@ var (
 	// ErrResourceNotFound 表示资源没有创建账户映射
 	ErrResourceNotFound = errors.New("资源账户映射不存在")
 )
+
+// modelMethodError 表示实时目录中有该模型，但它没有提供请求的方法，按 ErrModelNotFound 处理
+type modelMethodError struct {
+	Model  string
+	Method string
+}
+
+func (e *modelMethodError) Error() string {
+	return fmt.Sprintf("模型 %s 不支持 %s 方法，可调用 ListModels 查看各模型支持的方法", e.Model, e.Method)
+}
+
+// Is 让 modelMethodError 与 ErrModelNotFound 等价
+func (e *modelMethodError) Is(target error) bool {
+	return target == ErrModelNotFound
+}
 
 // AllCoolingError 表示请求的全部候选账户都在冷却且不会很快恢复
 type AllCoolingError struct {
@@ -94,24 +115,46 @@ func (e *AllCoolingError) Error() string {
 	return message + "；" + e.Reason
 }
 
-// RetryAt 返回最早恢复的时刻
-func (e *AllCoolingError) RetryAt(time.Time) time.Time {
+// RetryAt 返回最早恢复的时刻，最早恢复的是权限拒绝冷却且在一分钟之后时返回零值
+func (e *AllCoolingError) RetryAt(now time.Time) time.Time {
+	if e.accountRejection() && e.Until.Sub(now) > time.Minute {
+		return time.Time{}
+	}
 	return e.Until
 }
 
-// HTTPStatus 返回额度耗尽对应的公开状态码
+// HTTPStatus 返回额度耗尽对应的 429，最早恢复的是权限拒绝冷却时返回账户暂时不可用的 503，是地区不支持冷却时返回 403
 func (e *AllCoolingError) HTTPStatus() int {
+	switch {
+	case e.accountRejection():
+		return http.StatusServiceUnavailable
+	case strings.HasPrefix(e.Reason, RegionRejectionKind):
+		return http.StatusForbidden
+	}
 	return http.StatusTooManyRequests
 }
 
-// ErrorCode 返回 OpenAI 兼容的额度错误代码
+// ErrorCode 返回 OpenAI 兼容的额度错误代码，最早恢复的是权限拒绝冷却时为账户暂时不可用，是地区不支持冷却时为空
 func (e *AllCoolingError) ErrorCode() string {
+	switch {
+	case e.accountRejection():
+		return "account_unavailable"
+	case strings.HasPrefix(e.Reason, RegionRejectionKind):
+		return ""
+	}
 	return "rate_limit_exceeded"
+}
+
+// accountRejection 判断最早恢复的冷却是否为上游 403、协议错误码 7 的权限拒绝冷却
+func (e *AllCoolingError) accountRejection() bool {
+	return strings.HasPrefix(e.Reason, AccountRejectionKind)
 }
 
 // AccountsNotReadyError 表示支持请求的账户都处于不可调度状态
 type AccountsNotReadyError struct {
 	Reasons []string
+	// States 是各不可调度账户的状态，与 Reasons 一一对应，停用的账户为 AccountDisabled
+	States []AccountState
 }
 
 func (e *AccountsNotReadyError) Error() string {
@@ -130,6 +173,8 @@ func accountStateReason(account *Account) string {
 		reason = fmt.Sprintf("%s 已停用", account.ID)
 	case account.State == AccountAuthRequired:
 		reason = fmt.Sprintf("%s 需要重新登录", account.ID)
+	case account.State == AccountRestricted:
+		reason = fmt.Sprintf("%s 服务受限", account.ID)
 	case account.State == AccountUnavailable:
 		reason = fmt.Sprintf("%s 不可用", account.ID)
 	default:
@@ -141,14 +186,31 @@ func accountStateReason(account *Account) string {
 	return reason
 }
 
-// AccountConfig 表示账户目录中的固定最小配置
+// MaxAccountNoteLength 是账户备注允许的最大 Unicode 字符数
+const MaxAccountNoteLength = 120
+
+// TruncateAccountNote 规范化账户备注：去掉首尾空白、折叠换行并在超过长度上限时按字符截断
+func TruncateAccountNote(note string) string {
+	cleaned := strings.Join(strings.FieldsFunc(strings.TrimSpace(note), func(r rune) bool {
+		return r == '\r' || r == '\n'
+	}), " ")
+	if utf8.RuneCountInString(cleaned) <= MaxAccountNoteLength {
+		return cleaned
+	}
+	return strings.TrimSpace(string([]rune(cleaned)[:MaxAccountNoteLength]))
+}
+
+// AccountConfig 表示账户目录中 account.json 的固定配置
+// 约束：Label 为合法 Google 邮箱，AuthUser 取值 [0, 9]，Note 不超过 MaxAccountNoteLength 个字符
 type AccountConfig struct {
-	Label    string `json:"label"`
-	Enabled  bool   `json:"enabled"`
-	Proxy    string `json:"proxy"`
-	Locale   string `json:"locale"`
-	Timezone string `json:"timezone"`
-	AuthUser int    `json:"auth_user,omitempty"`
+	Label    string    `json:"label"`
+	Note     string    `json:"note,omitempty"`
+	Enabled  bool      `json:"enabled"`
+	Proxy    string    `json:"proxy"`
+	Locale   string    `json:"locale"`
+	Timezone string    `json:"timezone"`
+	AuthUser int       `json:"auth_user,omitempty"`
+	AddedAt  time.Time `json:"added_at,omitzero"`
 }
 
 // ResourceBinding 记录上游资源的创建账户
@@ -172,6 +234,8 @@ type ResourceBinding struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// ExpiresAt 是上传文件的到期时间，零值表示不过期
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Shared 表示上传文件已设为知道链接的任何人可查看
+	Shared bool `json:"shared,omitempty"`
 }
 
 // generatedVideoRetention 是生成视频与其任务自完成起的保留时长
@@ -183,15 +247,12 @@ const bidiSessionRetention = 24 * time.Hour
 // temporaryFileRetention 是请求创建的临时 Drive 文件自上传起的保留时长，请求结束时删除，进程在请求进行中退出时由到期回收删除
 const temporaryFileRetention = 48 * time.Hour
 
-// expiresAt 返回绑定的到期时间，零值表示不按时间到期：内联附件按最近一次引用，上传文件按上传时确定的时间，旧版本请求上传的内联附件与 Omni 输入图片按上传时间，生成视频与任务按完成时间，Live 续接凭证按发放时间
+// expiresAt 返回绑定的到期时间，零值表示不按时间到期：内联附件按最近一次引用，上传文件按上传时确定的时间，生成视频与任务按完成时间，Live 续接凭证按发放时间
 func (binding ResourceBinding) expiresAt() time.Time {
 	switch binding.Kind {
 	case "inline-media":
 		return binding.UsedAt.Add(inlineMediaIdle)
 	case "drive-file":
-		if binding.ExpiresAt.IsZero() && binding.legacyTemporary() {
-			return binding.CreatedAt.Add(temporaryFileRetention)
-		}
 		return binding.ExpiresAt
 	case "video-file":
 		return binding.CreatedAt.Add(generatedVideoRetention)
@@ -211,35 +272,6 @@ func (binding ResourceBinding) driveFile() bool {
 	return binding.Kind == "inline-media" || binding.Kind == "drive-file" || binding.Kind == "video-file"
 }
 
-// legacyInlineMediaName 匹配旧版本以 drive-file 记录的请求内联附件的文件名
-var legacyInlineMediaName = regexp.MustCompile(`^inline-media-\d+$`)
-
-// omniInputImageName 匹配 Omni 视频任务上传的输入图片的文件名
-var omniInputImageName = regexp.MustCompile(`^` + omniVideoPrefix + `[a-z2-7]{26}-image-\d+$`)
-
-// legacyTemporary 表示没有到期时间的 drive-file 是旧版本请求上传的内联附件或 Omni 输入图片
-func (binding ResourceBinding) legacyTemporary() bool {
-	return binding.Purpose == "assistants" &&
-		(binding.SHA256 == "" && legacyInlineMediaName.MatchString(binding.Name) || omniInputImageName.MatchString(binding.Name))
-}
-
-// copySourceKey 以文件名、类型、大小与用途标识一个上传文件
-type copySourceKey struct {
-	name    string
-	mime    string
-	purpose string
-	size    int64
-}
-
-// legacyCopy 表示 drive-file 是旧版本请求创建的跨账户临时副本：没有到期时间、摘要与别名，sources 中有更早上传的同名、同类型、同大小、同用途的文件
-func (binding ResourceBinding) legacyCopy(sources map[copySourceKey]time.Time) bool {
-	if binding.Kind != "drive-file" || !binding.ExpiresAt.IsZero() || binding.SHA256 != "" || binding.Alias != "" {
-		return false
-	}
-	uploadedAt, exists := sources[copySourceKey{name: binding.Name, mime: binding.MIME, purpose: binding.Purpose, size: binding.Size}]
-	return exists && uploadedAt.Before(binding.CreatedAt)
-}
-
 // VideoResourceMetadata 保存 OpenAI 视频对象的持久字段与可下载的结果文件
 type VideoResourceMetadata struct {
 	Model   string `json:"model"`
@@ -250,6 +282,8 @@ type VideoResourceMetadata struct {
 	Prompt string `json:"prompt,omitempty"`
 	// CompletedAt 是结果视频登记时的 Unix 秒数
 	CompletedAt int64 `json:"completed_at,omitempty"`
+	// Shared 表示结果视频要设为知道链接的任何人可查看；有结果文件时该文件已分享
+	Shared bool `json:"shared,omitempty"`
 }
 
 type accountRuntimeState struct {
@@ -259,7 +293,23 @@ type accountRuntimeState struct {
 	BenefitTier        BenefitTier                `json:"benefit_tier,omitempty"`
 	CatalogFingerprint string                     `json:"catalog_fingerprint,omitempty"`
 	Proxy              string                     `json:"proxy,omitempty"`
+	// Restricted 是 Google 拒绝该账户使用 AI Studio 的原因与官网跳转页
+	Restricted string `json:"restricted,omitempty"`
+	// Assistant 是账户的 Build 写代码助手应用与其中可续接的对话
+	Assistant *assistantApplet `json:"assistant,omitempty"`
+	// Drive 是账户最近一次页面载入或 Drive 上传得知的 Google Drive 授权状态
+	Drive DriveAccess `json:"drive,omitempty"`
 }
+
+// DriveAccess 是账户的 Google Drive 授权状态，空串表示还没有得知
+type DriveAccess string
+
+const (
+	// DriveGranted 表示页面载入时取得了 Drive access token 或附件已上传到 Drive
+	DriveGranted DriveAccess = "granted"
+	// DriveDenied 表示页面载入时 GenerateAccessToken 返回 401 或 Drive 因缺少授权拒绝上传
+	DriveDenied DriveAccess = "denied"
+)
 
 // ModelAccessState 表示账户对单个模型的实测调用资格
 type ModelAccessState string
@@ -277,6 +327,10 @@ type ModelAccess struct {
 }
 
 // Account 表示一个稳定目录对应的 AI Studio 账户
+// 锁归属：storageMu 串行化 account.json 与 storage-state.json 读写
+// runtimeMu 串行化 runtime-state.json 读写与 runtime.lock；boundProxy、persistenceLocked 为原子字段
+// 其余调度与缓存字段由 AccountPool.mu 保护；跨进程 runtime.lock 在 runtimeMu 内且在 mu 外获取
+// 锁序：lease.operation -> storageMu -> pool.fileBindMu -> runtimeMu -> pool.mu
 type Account struct {
 	ID                    string        `json:"id"`
 	Directory             string        `json:"-"`
@@ -288,6 +342,7 @@ type Account struct {
 	Models                []Model       `json:"models,omitempty"`
 	BenefitTier           BenefitTier   `json:"benefit_tier"`
 	State                 AccountState  `json:"state"`
+	AddedAt               time.Time     `json:"added_at,omitzero"`
 	LastUsed              time.Time     `json:"last_used,omitempty"`
 	runtime               accountRuntimeState
 	runtimeData           []byte
@@ -298,23 +353,61 @@ type Account struct {
 	openingWaiters        int
 	leaseLock             *flock.Flock
 	storageMu             sync.Mutex
+	storageStatInfo       os.FileInfo
 	runtimeMu             sync.Mutex
-	persistenceLocked     bool
+	persistenceLocked     atomic.Bool
 	authGeneration        uint64
 	authCheckedAt         time.Time
 	modelAccessGeneration uint64
-	stateMessage          string
-	catalogErr            error
-	initializedAt         time.Time
-	buildModels           []Model
-	cachedCatalog         modelCatalog
-	boundProxy            atomic.Pointer[string]
+	// verifiedAt 是只推进了检查时间、尚未写回 runtime-state 的模型成功记录，按资格键索引，写回后删除已写入的项
+	verifiedAt map[string]time.Time
+	// verifiedGeneration 是 verifiedAt 记录时的模型资格目录版本
+	verifiedGeneration uint64
+	stateMessage       string
+	// transition 是停用收尾、目录同步或账户保存的进度，refresh 是立即刷新的进度
+	// 约束：账户状态取操作非空的 transition，否则取 refresh
+	transition    accountProgress
+	refresh       accountProgress
+	catalogErr    error
+	initializedAt time.Time
+	buildModels   []Model
+	cachedCatalog modelCatalog
+	// cachedModelIDs 与 cachedMigrated 缓存按 ID 排序的模型列表，仅在 Models 切片指针或长度变化时重算，由 pool.mu 保护
+	cachedModelsPtr *Model
+	cachedModelsLen int
+	cachedModelIDs  []string
+	cachedMigrated  []string
+	// cachedDeviceBound 缓存 DeviceBoundSession 判定，仅在认证代数或 Cookies/扩展切片变化时重算，由 pool.mu 保护
+	cachedDeviceBoundValid bool
+	cachedDeviceBound      bool
+	cachedAuthGen          uint64
+	cachedCookiesPtr       *StateCookie
+	cachedCookiesLen       int
+	cachedAuthExtPtr       *byte
+	cachedAuthExtLen       int
+	// catalogSyncedAt 是目录缓存最近一次同步的时刻，没有一致的缓存时为零值
+	catalogSyncedAt time.Time
+	// hiddenModels 是目录中官网隐藏模型 ID 到依据模型 ID 的映射，hiddenDiscovered 表示该目录同步时探测过官网隐藏模型
+	hiddenModels     map[string]string
+	hiddenDiscovered bool
+	// defaultModel 是官网页面下发的默认对话模型开关 45863024 的短模型名
+	defaultModel string
+	boundProxy   atomic.Pointer[string]
+	// assistantBusy 表示账户正在运行写代码助手生成
+	assistantBusy bool
+	// pendingProofs 是已选定该账户、还没有取完 proof 的生成租约数
+	pendingProofs int
+	// quotaDayStart 是 quotaDayRequests 对应的配额日起点
+	quotaDayStart time.Time
+	// quotaDayRequests 是账户在当前配额日内的请求数
+	quotaDayRequests int64
 }
 
 // AccountStatus 表示管理界面使用的脱敏账户状态
 type AccountStatus struct {
 	ID          string                   `json:"id"`
 	Label       string                   `json:"label"`
+	Note        string                   `json:"note,omitempty"`
 	State       AccountState             `json:"state"`
 	Enabled     bool                     `json:"enabled"`
 	Proxy       string                   `json:"proxy"`
@@ -324,10 +417,70 @@ type AccountStatus struct {
 	Models      []string                 `json:"models"`
 	BenefitTier string                   `json:"benefit_tier"`
 	Cooldowns   map[string]CooldownState `json:"-"`
+	AddedAt     *time.Time               `json:"added_at,omitempty"`
 	LastUsed    *time.Time               `json:"last_used,omitempty"`
 	Message     string                   `json:"message,omitempty"`
 	Directory   string                   `json:"-"`
-	DeviceBound bool                     `json:"device_bound"`
+	// Transition 是账户正在进行的后台操作，没有时为空
+	Transition AccountTransition `json:"-"`
+	// TransitionStep 是后台操作当前的步骤，操作没有分步时为空
+	TransitionStep AccountStep `json:"-"`
+	// TransitionIndex 与 TransitionTotal 是立即刷新当前步骤的序号与步数，其他操作为 0
+	TransitionIndex int `json:"-"`
+	TransitionTotal int `json:"-"`
+	// TransitionSince 是进入当前操作或步骤的时刻
+	TransitionSince time.Time `json:"-"`
+	// ActiveRequests 是账户上进行中的请求数
+	ActiveRequests int `json:"-"`
+	// CatalogError 是已有目录的账户最近一次权益或目录读取失败的原因，下一次读取成功后为空
+	CatalogError string `json:"-"`
+	// CatalogSyncedAt 是目录缓存最近一次同步的时刻，没有一致的缓存时为零值
+	CatalogSyncedAt time.Time `json:"-"`
+	// HiddenDiscovered 表示账户目录同步时探测过官网隐藏模型，HiddenModels 是目录中的官网隐藏模型数
+	HiddenDiscovered bool `json:"-"`
+	HiddenModels     int  `json:"-"`
+	// VerificationRequired 表示账户因上游要求验证而受限，可在官网验证页完成验证后恢复
+	VerificationRequired bool `json:"verification_required,omitempty"`
+	// DeviceBoundSession 表示账户会话带 __Secure-1PSIDRTS 且缺少本地续签材料，约 2 小时内失效
+	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// MigratedModels 是账户目录中被迁移到任务接口（ListModels field 79 为后台任务与模型目标）的模型 ID
+	MigratedModels []string `json:"-"`
+	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，只有 AdminStatus 填写
+	CallableModels []string `json:"-"`
+}
+
+// AccountTransition 是账户正在进行的后台操作
+type AccountTransition string
+
+const (
+	// AccountDraining 表示账户已停用，正在等待在途请求结束并关闭 Worker
+	AccountDraining AccountTransition = "draining"
+	// AccountSyncing 表示账户已启用、添加、导入或重新登录，正在载入页面同步模型目录
+	AccountSyncing AccountTransition = "syncing"
+	// AccountSaving 表示正在保存账户配置或登录状态
+	AccountSaving AccountTransition = "saving"
+	// AccountRefreshing 表示正在立即刷新账户
+	AccountRefreshing AccountTransition = "refreshing"
+)
+
+// AccountStep 是后台操作当前的步骤
+type AccountStep string
+
+const (
+	// AccountStepWaiting 表示操作正在等账户的在途请求结束
+	AccountStepWaiting AccountStep = "waiting"
+	// AccountStepCatalog 表示正在载入页面读取权益与模型目录
+	AccountStepCatalog AccountStep = "catalog"
+	// AccountStepVerifying 表示正在发一次生成请求核对验证状态
+	AccountStepVerifying AccountStep = "verifying"
+)
+
+// accountProgress 是一次后台操作的当前步骤、步骤序号与进入该步骤的时刻，没有序号时 index 与 total 为 0
+type accountProgress struct {
+	operation    AccountTransition
+	step         AccountStep
+	index, total int
+	since        time.Time
 }
 
 // AccountSelection 描述账户调度所需的能力或粘性条件
@@ -339,18 +492,31 @@ type AccountSelection struct {
 	AccountID         string
 	ResourceID        string
 	AllowedAccountIDs []string
+	keyAllowed        []string
 	// PreferredAccountID 是可用时先于其他账户选择的账户
 	PreferredAccountID string
-	PlaygroundOnly     bool
-	Channel            Channel
-	PreferredChannel   Channel
-	// IgnoreQuotaCooldown 为 true 时套餐限额与每日限额冷却中的账户照常参与选号
+	// PreferredAccountIDs 是按优先级排序的偏好账户列表，非空时优先于 PreferredAccountID
+	PreferredAccountIDs []string
+	// PreferIdlePage 为 true 时偏好账户只在当前有空闲页面时优先生效，否则退回当前路由策略
+	PreferIdlePage bool
+	// PreferDrive 为 true 时组内依次先选已授权 Drive、状态未知、Drive 不可用的账户，组间路由顺序不变
+	PreferDrive bool
+	// RequireDrive 为 true 时未指定账户的选号跳过 Drive 不可用的账户，全部不可用或按资源选到的所属账户不可用时返回 ErrNoDriveAccount
+	RequireDrive bool
+	// RequireInteractionDrive 为 true 时未指定账户的选号同样跳过 Drive 不可用的账户，只针对在该账户上经 Interaction 发送 ModelID 的账户
+	RequireInteractionDrive bool
+	PlaygroundOnly          bool
+	Channel                 Channel
+	PreferredChannel        Channel
+	// IgnoreQuotaCooldown 为 true 时套餐限额、每日限额与权限拒绝冷却中的账户照常参与选号，余量多的优先
+	// 拒绝记录有效期内曾拒绝过不大于 RequestSize 的请求的账户除外
 	IgnoreQuotaCooldown bool
-	anyTier             bool
-	anyState            bool
+	// RequestSize 是请求输入正文的字节数，0 表示未知
+	RequestSize  int64
+	anyTier      bool
+	anyState     bool
+	accountModel *Model
 }
-
-const preferredBootstrapModelID = "gemini-flash-latest"
 
 // ModelAccessKey 返回关联真实目录模型的独立资格键
 func ModelAccessKey(scope string, modelID string) string {
@@ -381,9 +547,126 @@ type AccountCandidateState struct {
 // AccountStore 从一个或多个账户文件或目录加载账户
 type AccountStore struct {
 	paths []string
+	// failuresMu 保护 failures
+	failuresMu sync.Mutex
+	// failures 是最近一次 Load 中无法载入、尚未删除的账户目录
+	failures []AccountLoadFailure
 }
 
-// AccountPool 在账户之间执行能力与并发槽位调度
+// AccountLoadFailure 是一个无法载入的账户目录与原因
+type AccountLoadFailure struct {
+	ID        string
+	Directory string
+	Err       error
+}
+
+// Failures 返回最近一次 Load 中无法载入、尚未删除的账户目录
+func (s *AccountStore) Failures() []AccountLoadFailure {
+	s.failuresMu.Lock()
+	defer s.failuresMu.Unlock()
+	return slices.Clone(s.failures)
+}
+
+// DeleteFailure 删除无法载入的账户目录 id，返回它是否是无法载入的账户目录
+func (s *AccountStore) DeleteFailure(id string) (bool, error) {
+	s.failuresMu.Lock()
+	defer s.failuresMu.Unlock()
+	index := slices.IndexFunc(s.failures, func(failure AccountLoadFailure) bool { return failure.ID == id })
+	if index < 0 {
+		return false, nil
+	}
+	if err := os.RemoveAll(s.failures[index].Directory); err != nil {
+		return true, fmt.Errorf("删除账户目录: %w", err)
+	}
+	s.failures = slices.Delete(s.failures, index, index+1)
+	return true, nil
+}
+
+// restrictedImportsName 是账户根目录中记下导入时被 Google 限制使用 AI Studio 的账户邮箱与原因的文件
+const restrictedImportsName = "restricted-imports.json"
+
+// RestrictedImports 返回账户根目录中记下的导入时被 Google 限制使用 AI Studio 的账户小写邮箱与原因，没有单一账户根目录时为空
+func (s *AccountStore) RestrictedImports() (map[string]string, error) {
+	records := make(map[string]string)
+	if len(s.paths) != 1 {
+		return records, nil
+	}
+	data, err := os.ReadFile(filepath.Join(s.paths[0], restrictedImportsName))
+	if os.IsNotExist(err) {
+		return records, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s: %w", restrictedImportsName, err)
+	}
+	if err := json.Unmarshal(data, &records); err != nil {
+		return nil, fmt.Errorf("解析 %s: %w", restrictedImportsName, err)
+	}
+	return records, nil
+}
+
+// RecordRestrictedImport 在账户根目录记下导入时被 Google 限制使用 AI Studio 的账户邮箱与原因
+func (s *AccountStore) RecordRestrictedImport(email string, reason string) error {
+	if len(s.paths) != 1 {
+		return nil
+	}
+	records, err := s.RestrictedImports()
+	if err != nil {
+		return err
+	}
+	records[strings.ToLower(strings.TrimSpace(email))] = reason
+	data, err := json.MarshalIndent(records, "", "  ")
+	if err != nil {
+		return fmt.Errorf("编码 %s: %w", restrictedImportsName, err)
+	}
+	if err := os.MkdirAll(s.paths[0], 0o755); err != nil {
+		return fmt.Errorf("创建账户根目录: %w", err)
+	}
+	return atomicWriteFile(filepath.Join(s.paths[0], restrictedImportsName), data, 0o600)
+}
+
+// AccountUsageEntry 表示单个账户在指定模型与通道上的最近使用时刻
+type AccountUsageEntry struct {
+	Account  string
+	Model    string
+	Channel  Channel
+	LastUsed time.Time
+}
+
+// AccountUsageSeed 保存启动或换代时注入账户池的历史使用信息
+type AccountUsageSeed struct {
+	Entries          []AccountUsageEntry
+	QuotaDayStart    time.Time
+	QuotaDayRequests map[string]int64
+}
+
+// channelUseKey 是账户与通道组合的最近使用键
+type channelUseKey struct {
+	accountID string
+	channel   Channel
+}
+
+// quotaResetLocation 是配额日重置使用的太平洋时区
+var quotaResetLocation = mustLoadQuotaResetLocation()
+
+func mustLoadQuotaResetLocation() *time.Location {
+	location, err := time.LoadLocation(quotaResetTimezone)
+	if err != nil {
+		panic(err)
+	}
+	return location
+}
+
+// QuotaDayStart 返回 now 所在配额日（太平洋时间 00:00）的起始时刻
+func QuotaDayStart(now time.Time) time.Time {
+	local := now.In(quotaResetLocation)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, quotaResetLocation)
+}
+
+// AccountPool 按账户能力、通道与 perAccountConcurrency 并发槽位调度请求
+// 锁归属：mu 保护调度表、账户运行态字段与 driveFull；fileBindMu 串行化跨账户文件名查重与绑定；
+// shortQuotaObserver 使用原子指针，sessions 合并同账户并发会话检查
+// 锁序：lease.operation -> account.storageMu -> fileBindMu -> account.runtimeMu -> mu
+// 跨进程 runtime.lock 始终在 account.runtimeMu 内且在 mu 之外获取
 type AccountPool struct {
 	mu                    sync.Mutex
 	accounts              []*Account
@@ -391,21 +674,43 @@ type AccountPool struct {
 	resources             map[string]string
 	perAccountConcurrency int
 	routingStrategy       string
-	lastPicked            map[string]string
-	lastPickedChannel     map[string]Channel
+	lastPickTime          time.Time
+	lastUsed              map[string]map[channelUseKey]time.Time
 	channels              []Channel
 	modelChannels         map[string]Channel
 	apiKeyAccounts        map[string][]string
+	modelAccounts         map[string][]string
+	accountOrder          map[string]int
 	changed               chan struct{}
 	// sessionCheck 以官网页面的方式打开 AI Studio 检查账户会话，为空时认证失败直接标记需要重新登录
 	sessionCheck func(context.Context, *Account) error
+	// generateContentAccounts 是被迁移到任务接口的模型改走 GenerateContent 的账户
+	generateContentAccounts map[string]bool
+	// buildChatAccounts 是专用于 -build 对话模型的账户，为空时不区分
+	buildChatAccounts map[string]bool
 	// sessions 合并同一账户并发的会话检查
 	sessions singleflight.Group
 	// fileBindMu 串行化文件绑定，使公开文件名的重名检查与绑定成为一步
 	fileBindMu sync.Mutex
+	// shortQuotaObserver 在账户收到不带详情的 429 时被调用，由运行时在后台刷新该账户的订阅状态
+	shortQuotaObserver atomic.Pointer[func(string)]
+	// driveFull 记录 Drive 存储空间已满的账户及其过期时间，由 mu 保护
+	driveFull map[string]driveFullEntry
 }
 
-// AccountLease 表示一个账户请求槽位
+// SetShortQuotaObserver 设置账户收到不带详情的 429 时的回调，fn 为空时清除
+func (p *AccountPool) SetShortQuotaObserver(fn func(string)) {
+	if fn == nil {
+		p.shortQuotaObserver.Store(nil)
+		return
+	}
+	p.shortQuotaObserver.Store(&fn)
+}
+
+// AccountLease 表示账户的一个并发请求槽位或管理独占租约
+// 锁归属：operation 保护 released、holds、releaseDeferred、afterRelease 与租约期持久化写回；
+// proofPending、assistantDone 与账户槽位计数由 pool.mu 保护；sessionOnce 保证单租约只做一次会话检查
+// 锁序：operation -> account.storageMu -> pool.fileBindMu -> account.runtimeMu -> pool.mu
 type AccountLease struct {
 	pool                  *AccountPool
 	account               *Account
@@ -417,10 +722,21 @@ type AccountLease struct {
 	channel               Channel
 	// ignoreQuotaCooldown 表示租约在全部账户冷却时取自套餐限额或每日限额冷却中的账户，这两种冷却不阻止它发送
 	ignoreQuotaCooldown bool
-	operation           sync.Mutex
-	released            bool
-	once                sync.Once
-	err                 error
+	// requestSize 是租约所服务请求的输入字节数
+	requestSize int64
+	// proofPending 表示生成租约还没有取完 proof，计入账户的 pendingProofs
+	proofPending bool
+	// assistantDone 表示本租约的写代码助手生成已结束，账户已可接其他 -build 请求
+	assistantDone bool
+	operation     sync.Mutex
+	released      bool
+	// holds 是 Retain 尚未结束的次数，大于 0 时 Release 推迟到最后一次结束
+	holds int
+	// releaseDeferred 表示 Release 已被推迟
+	releaseDeferred bool
+	// afterRelease 是租约归还后在后台执行的函数
+	afterRelease []func()
+	err          error
 	// sessionOnce 使同一租约内的认证失败只检查一次会话
 	sessionOnce sync.Once
 	// sessionErr 是本租约会话检查的结果
@@ -443,17 +759,15 @@ type AccountPublishLease struct {
 	err         error
 }
 
-// DefaultAccountConfig 返回新账户的最小配置
+// DefaultAccountConfig 返回新账户的最小配置，语言与时区由调用方按出口位置填写
 func DefaultAccountConfig(label string) AccountConfig {
 	return AccountConfig{
-		Label:    strings.TrimSpace(label),
-		Enabled:  true,
-		Locale:   DefaultAccountLocale(),
-		Timezone: DefaultAccountTimezone(),
+		Label:   strings.TrimSpace(label),
+		Enabled: true,
 	}
 }
 
-// NewAccountStore 创建账户目录存储
+// NewAccountStore 创建账户目录存储，paths 支持根目录、单账户目录或 storage-state.json 路径
 func NewAccountStore(paths ...string) *AccountStore {
 	cleaned := make([]string, 0, len(paths))
 	for _, value := range paths {
@@ -465,7 +779,7 @@ func NewAccountStore(paths ...string) *AccountStore {
 	return &AccountStore{paths: cleaned}
 }
 
-// Load 扫描账户目录并恢复冷却与资源粘性
+// Load 扫描账户目录并恢复冷却与资源粘性，无法载入的账户目录跳过并记入 Failures
 func (s *AccountStore) Load() ([]*Account, error) {
 	if len(s.paths) == 0 {
 		return nil, fmt.Errorf("账户路径为空")
@@ -484,13 +798,13 @@ func (s *AccountStore) Load() ([]*Account, error) {
 			return nil, fmt.Errorf("读取账户路径 %q: %w", source, err)
 		}
 		if !info.IsDir() {
-			if filepath.Base(absolute) != storageStateName {
-				return nil, fmt.Errorf("账户文件必须命名为 %s", storageStateName)
+			if filepath.Base(absolute) != StorageStateName {
+				return nil, fmt.Errorf("账户文件必须命名为 %s", StorageStateName)
 			}
 			directories = append(directories, filepath.Dir(absolute))
 			continue
 		}
-		if fileExists(filepath.Join(absolute, storageStateName)) || fileExists(filepath.Join(absolute, accountConfigName)) {
+		if fileExists(filepath.Join(absolute, StorageStateName)) || fileExists(filepath.Join(absolute, accountConfigName)) {
 			directories = append(directories, absolute)
 			continue
 		}
@@ -506,20 +820,44 @@ func (s *AccountStore) Load() ([]*Account, error) {
 				continue
 			}
 			directory := filepath.Join(absolute, entry.Name())
-			if fileExists(filepath.Join(directory, storageStateName)) || fileExists(filepath.Join(directory, accountConfigName)) {
+			if fileExists(filepath.Join(directory, StorageStateName)) || fileExists(filepath.Join(directory, accountConfigName)) {
 				directories = append(directories, directory)
 			}
 		}
 	}
 	sort.Strings(directories)
 
+	type loaded struct {
+		account *Account
+		err     error
+	}
+	results := make([]loaded, len(directories))
+	catalogs := newCatalogParses()
+	var next atomic.Int64
+	var group sync.WaitGroup
+	for range min(len(directories), max(runtime.GOMAXPROCS(0), 8)) {
+		group.Go(func() {
+			for {
+				index := int(next.Add(1)) - 1
+				if index >= len(directories) {
+					return
+				}
+				account, err := loadAccount(directories[index], catalogs)
+				results[index] = loaded{account, err}
+			}
+		})
+	}
+	group.Wait()
+
 	accounts := make([]*Account, 0, len(directories))
 	ids := make(map[string]struct{}, len(directories))
 	resources := make(map[string]string)
-	for _, directory := range directories {
-		account, err := loadAccount(directory)
+	var failures []AccountLoadFailure
+	for index, directory := range directories {
+		account, err := results[index].account, results[index].err
 		if err != nil {
-			return nil, err
+			failures = append(failures, AccountLoadFailure{ID: filepath.Base(directory), Directory: directory, Err: err})
+			continue
 		}
 		if _, exists := ids[account.ID]; exists {
 			return nil, fmt.Errorf("账户 ID 重复: %s", account.ID)
@@ -533,6 +871,9 @@ func (s *AccountStore) Load() ([]*Account, error) {
 		}
 		accounts = append(accounts, account)
 	}
+	s.failuresMu.Lock()
+	s.failures = failures
+	s.failuresMu.Unlock()
 	return accounts, nil
 }
 
@@ -559,6 +900,18 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 		return nil, nil, err
 	}
 	accountConfig.Label = id
+	if accountConfig.AddedAt.IsZero() {
+		accountConfig.AddedAt = time.Now().UTC()
+	}
+	directory := filepath.Join(root, id)
+	if _, err := os.Stat(directory); err == nil {
+		if !isStalePageCacheDirectory(directory) {
+			return nil, nil, fmt.Errorf("%w: %s", ErrAccountExists, id)
+		}
+		if err := os.RemoveAll(directory); err != nil {
+			return nil, nil, fmt.Errorf("删除账户目录: %w", err)
+		}
+	}
 	temporary, err := os.MkdirTemp(root, ".account-*.tmp")
 	if err != nil {
 		return nil, nil, fmt.Errorf("创建临时账户目录: %w", err)
@@ -567,18 +920,17 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 	if err := writeAccountConfig(filepath.Join(temporary, accountConfigName), accountConfig); err != nil {
 		return nil, nil, err
 	}
-	if err := WriteStorageState(filepath.Join(temporary, storageStateName), state); err != nil {
+	if err := WriteStorageState(filepath.Join(temporary, StorageStateName), state); err != nil {
 		return nil, nil, err
 	}
-	directory := filepath.Join(root, id)
-	account, err := loadAccount(temporary)
+	account, err := loadAccount(temporary, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	account.ID = id
 	account.Directory = directory
 	account.ConfigPath = filepath.Join(directory, accountConfigName)
-	account.StoragePath = filepath.Join(directory, storageStateName)
+	account.StoragePath = filepath.Join(directory, StorageStateName)
 	account.RuntimePath = filepath.Join(directory, runtimeStateName)
 	publishLease, err := acquireAccountPublishLease(account, false)
 	if err != nil {
@@ -590,10 +942,36 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 	if err := validatePersistentAccountFiles(account); err != nil {
 		return nil, nil, errors.Join(err, os.RemoveAll(directory), publishLease.Release())
 	}
+	if info, statErr := os.Stat(account.StoragePath); statErr == nil {
+		account.storageStatInfo = info
+	}
 	return account, publishLease, nil
 }
 
-// Delete 删除账户的稳定目录
+// isStalePageCacheDirectory 判断目录是否仅包含 SpiderMonkey 页面缓存或存储残留文件且不含账户数据与子目录
+func isStalePageCacheDirectory(directory string) bool {
+	entries, err := os.ReadDir(directory)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !isPageCacheArtifactName(entry.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPageCacheArtifactName 判断文件名是否为 SpiderMonkey 页面缓存或存储文件及其原子写临时文件
+func isPageCacheArtifactName(name string) bool {
+	switch name {
+	case pageCacheFile, pageStorageFile:
+		return true
+	}
+	return strings.HasSuffix(name, ".tmp") && (strings.HasPrefix(name, "."+pageCacheFile+"-") || strings.HasPrefix(name, "."+pageStorageFile+"-"))
+}
+
+// Delete 删除账户目录；未持有持久化锁时先获取文件租约与 runtime 锁，账户在用时返回 ErrAccountLeased
 func (s *AccountStore) Delete(account *Account) error {
 	directory := account.Directory
 	if _, err := os.Stat(directory); err != nil {
@@ -602,10 +980,7 @@ func (s *AccountStore) Delete(account *Account) error {
 		}
 		return fmt.Errorf("读取账户目录: %w", err)
 	}
-	account.storageMu.Lock()
-	lockedByPool := account.persistenceLocked
-	account.storageMu.Unlock()
-	if lockedByPool {
+	if account.persistenceLocked.Load() {
 		if err := os.RemoveAll(directory); err != nil {
 			return fmt.Errorf("删除账户目录: %w", err)
 		}
@@ -655,6 +1030,9 @@ func (c AccountConfig) Validate() error {
 	if c.AuthUser < 0 || c.AuthUser > 9 {
 		return fmt.Errorf("账户 auth_user 无效: %d", c.AuthUser)
 	}
+	if utf8.RuneCountInString(strings.TrimSpace(c.Note)) > MaxAccountNoteLength {
+		return fmt.Errorf("账户备注不能超过 %d 个字符", MaxAccountNoteLength)
+	}
 	if err := appconfig.ValidateProxy(c.Proxy); err != nil {
 		return fmt.Errorf("账户 proxy 无效: %w", err)
 	}
@@ -684,14 +1062,13 @@ func (a *Account) PoolProxy(globalProxy string) string {
 	return strings.TrimSpace(globalProxy)
 }
 
-// AcceptLanguage 返回账户 locale 对应的请求语言头
+// AcceptLanguage 返回账户 locale 对应的请求语言头，非英语账户按 Firefox 规则带 en-US 与 en 回退
 func (a *Account) AcceptLanguage() string {
 	locale := strings.TrimSpace(a.Config.Locale)
-	language, _, _ := strings.Cut(locale, "-")
-	if language == "" || strings.EqualFold(language, locale) {
-		return locale
+	if locale == "" {
+		return ""
 	}
-	return locale + "," + strings.ToLower(language) + ";q=0.9"
+	return camoufoxnative.AcceptLanguageHeader(locale)
 }
 
 // SupportsModel 判断账户实时目录是否包含模型
@@ -731,43 +1108,48 @@ func (a *Account) SupportsMethod(modelID string, method string) bool {
 }
 
 func accountSupportsSelection(account *Account, selection AccountSelection) bool {
-	modelID := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
-	if modelID == "" {
-		return true
+	model := selection.accountModel
+	if model == nil {
+		modelID := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+		if modelID == "" {
+			return true
+		}
+		for index := range account.Models {
+			if modelMatchesID(account.Models[index], modelID) {
+				model = &account.Models[index]
+				break
+			}
+		}
 	}
-	for _, model := range account.Models {
-		if !modelMatchesID(model, modelID) {
-			continue
-		}
-		if !selection.anyTier && !modelAllowedByTier(model, account.BenefitTier) {
-			return false
-		}
-		if strings.TrimSpace(selection.Method) != "" && !hasMethod(model, selection.Method) {
-			return false
-		}
-		return strings.TrimSpace(selection.Capability) == "" || model.Capabilities[selection.Capability]
-	}
-	return false
+	return model != nil && (selection.anyTier || modelAllowedByTier(*model, account.BenefitTier)) &&
+		(strings.TrimSpace(selection.Method) == "" || hasMethod(*model, selection.Method)) &&
+		(strings.TrimSpace(selection.Capability) == "" || model.Capabilities[selection.Capability])
 }
 
-// CatalogModels 返回完整目录，每项带有启用账户可以调用的通道，按 callableFirst 排列
+// CatalogModels 返回完整目录，每项带有启用账户可以调用的通道，本服务调用不了的模型标明原因且没有通道，按 callableFirst 排列
 func (p *AccountPool) CatalogModels(models []Model) []Model {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	catalog := make([]Model, len(models))
 	for index, model := range models {
-		model.Channels = p.modelChannelsLocked(model, false)
+		model.Channels = nil
+		if model.Unavailable = modelUnavailableReason(model); model.Unavailable == "" {
+			model.Channels = p.modelChannelsLocked(model, false)
+		}
 		catalog[index] = model
 	}
 	return callableFirst(catalog)
 }
 
-// PublicModels 返回已启用通道可以提供的目录项，只因账户权益不足而无法调用的模型同样列出且通道为空，按 callableFirst 排列
+// PublicModels 返回已启用通道可以提供的目录项，只因账户订阅权益不足而无法调用的模型同样列出且通道为空，本服务调用不了的模型不列出，按 callableFirst 排列
 func (p *AccountPool) PublicModels(models []Model) []Model {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	public := make([]Model, 0, len(models))
 	for _, model := range models {
+		if modelUnavailableReason(model) != "" {
+			continue
+		}
 		model.Channels = p.modelChannelsLocked(model, false)
 		if len(model.Channels) == 0 && len(p.modelChannelsLocked(model, true)) == 0 {
 			continue
@@ -777,13 +1159,18 @@ func (p *AccountPool) PublicModels(models []Model) []Model {
 	return callableFirst(public)
 }
 
-// callableFirst 保持原顺序依次排列有通道的普通模型、经后台任务生成的 agent 与没有通道的普通模型
+// callableFirst 保持原顺序依次排列有通道的普通模型、agent、没有通道的普通模型与本服务调用不了的模型，没有方法的模型 Methods 为空切片而不是 nil，各出口输出 []
 func callableFirst(models []Model) []Model {
 	ordered := make([]Model, 0, len(models))
-	var agents, restricted []Model
+	var agents, restricted, unavailable []Model
 	for _, model := range models {
+		if model.Methods == nil {
+			model.Methods = []string{}
+		}
 		switch {
-		case model.Capabilities["interaction_task"]:
+		case model.Unavailable != "":
+			unavailable = append(unavailable, model)
+		case interactionRouting(model, GenerationDefaults{}, ChannelPlayground).IsAgent():
 			agents = append(agents, model)
 		case len(model.Channels) == 0:
 			restricted = append(restricted, model)
@@ -791,7 +1178,7 @@ func callableFirst(models []Model) []Model {
 			ordered = append(ordered, model)
 		}
 	}
-	return append(append(ordered, agents...), restricted...)
+	return append(append(append(ordered, agents...), restricted...), unavailable...)
 }
 
 // MissingModel 判断已载入的实时目录中没有该模型，请求会以 ErrModelNotFound 失败
@@ -842,12 +1229,13 @@ func modelMatchesID(model Model, modelID string) bool {
 	return false
 }
 
-// NewAccountPool 创建账户独占调度池
+// NewAccountPool 创建账户调度池，单账户并发槽位上限为 perAccountConcurrency（须 >= 1），默认策略为 round-robin
 func NewAccountPool(accounts []*Account, perAccountConcurrency int) *AccountPool {
 	p := &AccountPool{
 		accounts: append([]*Account(nil), accounts...), byID: make(map[string]*Account, len(accounts)),
 		resources: make(map[string]string), perAccountConcurrency: perAccountConcurrency, changed: make(chan struct{}),
-		routingStrategy: "round-robin", lastPicked: make(map[string]string), lastPickedChannel: make(map[string]Channel),
+		routingStrategy: "round-robin",
+		lastUsed:        make(map[string]map[channelUseKey]time.Time),
 	}
 	for _, account := range p.accounts {
 		if account.runtime.Cooldowns == nil {
@@ -878,13 +1266,28 @@ func (p *AccountPool) Account(accountID string) (*Account, error) {
 	return account, nil
 }
 
+// EffectiveProxy 在池锁内返回账户固定代理、代理池绑定或全局代理
+func (p *AccountPool) EffectiveProxy(accountID string, globalProxy string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	if account == nil {
+		return "", fmt.Errorf("%w: %s", ErrAccountNotFound, accountID)
+	}
+	return account.EffectiveProxy(globalProxy), nil
+}
+
+// isCurrentAccount 判断 account 是否仍为池中该 ID 当前有效的账户实例
+func (p *AccountPool) isCurrentAccount(account *Account) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.byID[account.ID] == account
+}
+
 // Add 将新账户加入当前调度池
 func (p *AccountPool) Add(account *Account) (resultErr error) {
 	if account.ConfigPath != "" {
-		account.storageMu.Lock()
-		lockedExternally := account.persistenceLocked
-		account.storageMu.Unlock()
-		if !lockedExternally {
+		if !account.persistenceLocked.Load() {
 			leaseLock, err := acquireAccountFileLease(account.StoragePath)
 			if errors.Is(err, ErrAccountLeased) {
 				return fmt.Errorf("%w: %s", ErrAccountLeased, account.ID)
@@ -987,13 +1390,9 @@ func (p *AccountPool) Remove(accountID string, deleteDirectory func(*Account) er
 		p.mu.Unlock()
 		return nil, err
 	}
-	account.storageMu.Lock()
-	account.persistenceLocked = true
-	account.storageMu.Unlock()
+	account.persistenceLocked.Store(true)
 	deleteErr := deleteDirectory(account)
-	account.storageMu.Lock()
-	account.persistenceLocked = false
-	account.storageMu.Unlock()
+	account.persistenceLocked.Store(false)
 	var releaseErr error
 	if runtimeLock != nil {
 		releaseErr = runtimeLock.Unlock()
@@ -1016,6 +1415,7 @@ func (p *AccountPool) Remove(accountID string, deleteDirectory func(*Account) er
 		}
 	}
 	delete(p.byID, accountID)
+	delete(p.driveFull, accountID)
 	for index, candidate := range p.accounts {
 		if candidate.ID == accountID {
 			p.accounts = append(p.accounts[:index], p.accounts[index+1:]...)
@@ -1027,8 +1427,9 @@ func (p *AccountPool) Remove(accountID string, deleteDirectory func(*Account) er
 	return account, releaseErr
 }
 
-// AcquireAccount 为管理操作获取不受调度状态限制的指定账户租约
-func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*AccountLease, error) {
+// BeginExclusiveAccount 立即登记指定账户的独占等待者以阻挡后续新普通租约，返回完成独占获取的函数
+// 调用方必须调用返回函数（或在不再等待时传已取消的 ctx 调用）以释放等待计数
+func (p *AccountPool) BeginExclusiveAccount(accountID string) (func(context.Context) (*AccountLease, error), error) {
 	accountID = strings.TrimSpace(accountID)
 	p.mu.Lock()
 	waitingAccount := p.byID[accountID]
@@ -1039,12 +1440,32 @@ func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*Ac
 	waitingAccount.exclusiveWaiters++
 	p.notifyLocked()
 	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		waitingAccount.exclusiveWaiters--
-		p.notifyLocked()
-		p.mu.Unlock()
-	}()
+	var releaseOnce sync.Once
+	releaseWaiter := func() {
+		releaseOnce.Do(func() {
+			p.mu.Lock()
+			waitingAccount.exclusiveWaiters--
+			p.notifyLocked()
+			p.mu.Unlock()
+		})
+	}
+	return func(ctx context.Context) (*AccountLease, error) {
+		defer releaseWaiter()
+		return p.waitExclusiveAccount(ctx, accountID)
+	}, nil
+}
+
+// AcquireAccount 为管理操作获取指定账户的独占租约，等待在途请求与认证刷新结束，不受调度状态与冷却限制
+func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*AccountLease, error) {
+	wait, err := p.BeginExclusiveAccount(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return wait(ctx)
+}
+
+// waitExclusiveAccount 在已登记 exclusiveWaiters 的前提下等待在途请求与认证刷新结束并获取账户独占租约
+func (p *AccountPool) waitExclusiveAccount(ctx context.Context, accountID string) (*AccountLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1098,11 +1519,11 @@ func (p *AccountPool) AcquireAccount(ctx context.Context, accountID string) (*Ac
 	}
 }
 
-// AcquireFor 按模型方法账户或资源粘性获取账户槽位
+// AcquireFor 按模型、方法、账户或资源粘性获取账户并发槽位，无空闲槽位或冷却中时阻塞等待至可用或 ctx 取消
 func (p *AccountPool) AcquireFor(ctx context.Context, selection AccountSelection) (*AccountLease, error) {
-	selection = p.keyScopedSelection(ctx, selection)
+	selection = p.ScopedSelection(ctx, selection)
 	if selection.ResourceID != "" {
-		if err := p.refreshResource(ctx, selection.ResourceID); err != nil {
+		if err := p.refreshSelectionResource(ctx, selection); err != nil {
 			return nil, err
 		}
 	}
@@ -1182,19 +1603,6 @@ func (p *AccountPool) AcquireFor(ctx context.Context, selection AccountSelection
 	}
 }
 
-// resourcesOfKind 返回各账户绑定的指定类型资源 ID
-func (p *AccountPool) resourcesOfKind(kind string) map[string][]string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	owned := make(map[string][]string)
-	for resourceID, owner := range p.resources {
-		if p.byID[owner].runtime.Resources[resourceID].Kind == kind {
-			owned[owner] = append(owned[owner], resourceID)
-		}
-	}
-	return owned
-}
-
 // resourceOwners 返回持有已绑定资源的账户
 func (p *AccountPool) resourceOwners() []string {
 	p.mu.Lock()
@@ -1208,11 +1616,11 @@ func (p *AccountPool) resourceOwners() []string {
 	return owners
 }
 
-// TryAcquireFor 尝试获取账户槽位并立即返回当前结果
+// TryAcquireFor 非阻塞尝试获取账户并发槽位，返回的 bool 表示当前是否存在可等待的合格候选账户
 func (p *AccountPool) TryAcquireFor(ctx context.Context, selection AccountSelection) (*AccountLease, bool, error) {
-	selection = p.keyScopedSelection(ctx, selection)
+	selection = p.ScopedSelection(ctx, selection)
 	if selection.ResourceID != "" {
-		if err := p.refreshResource(ctx, selection.ResourceID); err != nil {
+		if err := p.refreshSelectionResource(ctx, selection); err != nil {
 			return nil, false, err
 		}
 	}
@@ -1307,20 +1715,67 @@ func (p *AccountPool) noEligibleErrorLocked(selection AccountSelection) error {
 		return errNoAccounts
 	}
 	selection.ModelID = strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+	scope, bound := p.modelScopeLocked(selection.ModelID)
+	if err := p.scopedModelAccessErrorLocked(selection, scope, bound); err != nil {
+		return err
+	}
 	var reasons []string
+	var states []AccountState
 	for _, account := range p.accounts {
-		if account.Config.Enabled && account.State == AccountReady {
+		if account.Config.Enabled && account.State == AccountReady || bound && !slices.Contains(scope, account.ID) {
 			continue
 		}
 		if selection.ModelID != "" && !p.accountSupportsAnyChannelLocked(account, selection) {
 			continue
 		}
 		reasons = append(reasons, accountStateReason(account))
+		state := account.State
+		if !account.Config.Enabled {
+			state = AccountDisabled
+		}
+		states = append(states, state)
+	}
+	if len(reasons) == 0 && bound {
+		return fmt.Errorf("%w：模型 %s 绑定的账户都无法调用", ErrNoEligibleAccount, selection.ModelID)
 	}
 	if len(reasons) == 0 {
 		return ErrNoEligibleAccount
 	}
-	return &AccountsNotReadyError{Reasons: reasons}
+	return &AccountsNotReadyError{Reasons: reasons, States: states}
+}
+
+// scopedModelAccessErrorLocked 返回请求限定的账户（按请求指定、key 绑定或模型绑定）只因权益不足而无法调用模型时写明账户与所需权益的错误
+func (p *AccountPool) scopedModelAccessErrorLocked(selection AccountSelection, scope []string, bound bool) error {
+	pinned := strings.TrimSpace(selection.AccountID)
+	if selection.ModelID == "" || pinned == "" && selection.AllowedAccountIDs == nil && !bound {
+		return nil
+	}
+	anyTier := selection
+	anyTier.anyTier = true
+	var accounts []string
+	var modes []int64
+	for _, account := range p.accounts {
+		if !account.Config.Enabled || pinned != "" && account.ID != pinned || bound && !slices.Contains(scope, account.ID) ||
+			selection.AllowedAccountIDs != nil && !slices.Contains(selection.AllowedAccountIDs, account.ID) {
+			continue
+		}
+		if p.accountSupportsAnyChannelLocked(account, selection) {
+			return nil
+		}
+		if !p.accountSupportsAnyChannelLocked(account, anyTier) {
+			continue
+		}
+		accounts = append(accounts, account.ID)
+		for _, model := range account.Models {
+			if modelMatchesID(model, selection.ModelID) {
+				modes = unionInt64(modes, model.AccessModes)
+			}
+		}
+	}
+	if len(accounts) == 0 {
+		return nil
+	}
+	return &ModelAccessError{Model: selection.ModelID, AccessModes: modes, Accounts: accounts}
 }
 
 func (p *AccountPool) markStaleAccountUnavailable(account *Account) {
@@ -1351,7 +1806,7 @@ func (p *AccountPool) validateSelectionLocked(selection AccountSelection) error 
 		return fmt.Errorf("%w: %s", ErrModelNotFound, modelID)
 	}
 	if selection.Method != "" && !p.hasModelMethodLocked(modelID, selection.Method) {
-		return fmt.Errorf("%w: 模型 %s 不支持 %s", ErrModelNotFound, modelID, selection.Method)
+		return &modelMethodError{Model: modelID, Method: selection.Method}
 	}
 	if selection.Capability != "" && !p.hasModelCapabilityLocked(modelID, selection.Capability) {
 		return fmt.Errorf("%w: 模型 %s 不支持 %s", ErrModelNotFound, modelID, selection.Capability)
@@ -1384,7 +1839,6 @@ func (p *AccountPool) modelAccessErrorLocked(selection AccountSelection) error {
 	return &ModelAccessError{Model: modelID, AccessModes: modes}
 }
 
-// enabledAccountSupportsLocked 判断是否有启用账户的某个通道支持选择
 func (p *AccountPool) enabledAccountSupportsLocked(selection AccountSelection) bool {
 	for _, account := range p.accounts {
 		if account.Config.Enabled && p.accountSupportsAnyChannelLocked(account, selection) {
@@ -1429,7 +1883,7 @@ func (l *AccountLease) markAuthenticationValidAt(checkedAt time.Time) error {
 	return l.markAuthenticationStateAt(false, "", checkedAt)
 }
 
-// confirmAuthenticationFailureAt 在账户会话失效时保存长连接中指定轮次的认证失败状态
+// confirmAuthenticationFailureAt 在账户会话失效时保存长连接中指定轮次的认证失败状态，会话检查被转到 Google 受限页时把账户标为服务受限
 func (l *AccountLease) confirmAuthenticationFailureAt(ctx context.Context, cause error, checkedAt time.Time) error {
 	l.pool.mu.Lock()
 	check := l.pool.sessionCheck
@@ -1444,6 +1898,9 @@ func (l *AccountLease) confirmAuthenticationFailureAt(ctx context.Context, cause
 				return nil, err
 			})
 		})
+		if denial := RestrictionDenial(l.sessionErr); denial != nil {
+			return l.pool.MarkRestricted(l.account.ID, denial)
+		}
 		if !errors.Is(l.sessionErr, camoufoxnative.ErrAuthenticationRequired) {
 			return nil
 		}
@@ -1460,20 +1917,23 @@ func (l *AccountLease) CoolingDown(modelID string) bool {
 	if account == nil {
 		return false
 	}
-	_, active := selectionCooldown(account, scope, AccountSelection{IgnoreQuotaCooldown: l.ignoreQuotaCooldown}, time.Now())
+	_, active := selectionCooldown(account, scope, AccountSelection{IgnoreQuotaCooldown: l.ignoreQuotaCooldown, RequestSize: l.requestSize}, time.Now())
 	return active
 }
 
-// AccountCoolingDown 返回账户当前是否处于全局或指定模型的冷却
-func (p *AccountPool) AccountCoolingDown(accountID string, modelID string) bool {
+// AccountCooldownUntil 返回账户当前全局或指定模型冷却的结束时刻，未冷却时返回零值
+func (p *AccountPool) AccountCooldownUntil(accountID string, modelID string) time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	account := p.byID[strings.TrimSpace(accountID)]
 	if account == nil {
-		return false
+		return time.Time{}
 	}
-	_, active := accountCooldown(account, strings.TrimPrefix(strings.TrimSpace(modelID), "models/"), time.Now())
-	return active
+	state, active := accountCooldown(account, strings.TrimPrefix(strings.TrimSpace(modelID), "models/"), time.Now())
+	if !active {
+		return time.Time{}
+	}
+	return state.Until
 }
 
 // markAuthenticationStateAt 写回指定顺序时间的账户认证状态
@@ -1527,8 +1987,10 @@ func (l *AccountLease) SaveStorageState(state StorageState) error {
 	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
 		return err
 	}
+	info, _ := os.Stat(l.account.StoragePath)
 	l.pool.mu.Lock()
 	l.account.StorageState = state
+	l.account.storageStatInfo = info
 	l.account.authGeneration++
 	l.authGeneration = l.account.authGeneration
 	l.account.authCheckedAt = time.Time{}
@@ -1541,6 +2003,23 @@ func (l *AccountLease) AuthGeneration() uint64 {
 	l.pool.mu.Lock()
 	defer l.pool.mu.Unlock()
 	return l.account.authGeneration
+}
+
+// StorageState 返回池内缓存的账户认证状态副本
+func (l *AccountLease) StorageState() StorageState {
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	return l.account.StorageState
+}
+
+// CachedStorageState 在磁盘 storage-state.json 未变化时返回内存缓存，磁盘变化或尚未缓存时从磁盘重新加载
+func (l *AccountLease) CachedStorageState() (StorageState, error) {
+	l.operation.Lock()
+	defer l.operation.Unlock()
+	if l.released {
+		return StorageState{}, fmt.Errorf("账户租约已释放")
+	}
+	return l.pool.cachedStorageState(l.account)
 }
 
 // WaitForAuthRefresh 等待其他正常请求释放，或等到 generation 之后已经提交的新认证；等待 Worker 启动占位的租约不算正常请求
@@ -1611,8 +2090,10 @@ func (l *AccountLease) RefreshStorageState(
 	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
 		return err
 	}
+	info, _ := os.Stat(l.account.StoragePath)
 	l.pool.mu.Lock()
 	l.account.StorageState = state
+	l.account.storageStatInfo = info
 	l.account.authGeneration++
 	l.authGeneration = l.account.authGeneration
 	l.account.authCheckedAt = time.Time{}
@@ -1620,7 +2101,36 @@ func (l *AccountLease) RefreshStorageState(
 	return nil
 }
 
-// BeginAuthRefresh 为当前账户取得认证刷新独占窗口
+// RecoverRuntime 在 generation 未变时执行 recover 并递增认证版本号，使同时等待恢复的同账户请求结束等待并复用恢复后的运行时
+func (l *AccountLease) RecoverRuntime(generation uint64, recover func() error) error {
+	l.operation.Lock()
+	defer l.operation.Unlock()
+	if l.released {
+		return fmt.Errorf("账户租约已释放")
+	}
+	l.account.storageMu.Lock()
+	defer l.account.storageMu.Unlock()
+	l.pool.mu.Lock()
+	currentGeneration := l.account.authGeneration
+	l.pool.mu.Unlock()
+	if generation != currentGeneration {
+		l.authGeneration = currentGeneration
+		return nil
+	}
+	if err := recover(); err != nil {
+		return err
+	}
+	l.pool.mu.Lock()
+	l.account.authGeneration++
+	l.authGeneration = l.account.authGeneration
+	l.account.authCheckedAt = time.Time{}
+	l.pool.notifyLocked()
+	l.pool.mu.Unlock()
+	return nil
+}
+
+// BeginAuthRefresh 进入账户认证刷新阶段并阻止分配新的普通槽位，返回退出函数
+// 租约已释放或账户处于管理独占时返回 false；依据见 docs/protocol.md「2. SAPISID、Chrome DBSC、Cookie 与账户状态」
 func (l *AccountLease) BeginAuthRefresh() (func(), bool) {
 	l.operation.Lock()
 	defer l.operation.Unlock()
@@ -1657,22 +2167,195 @@ func (l *AccountLease) SaveConfig(value AccountConfig) error {
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
+	if value.AddedAt.IsZero() {
+		value.AddedAt = l.account.Config.AddedAt
+	}
 	if err := writeAccountConfig(l.account.ConfigPath, value); err != nil {
 		return err
 	}
 	l.pool.mu.Lock()
-	wasDisabled := l.account.State == AccountDisabled
-	l.account.Config = value
-	if !value.Enabled {
-		l.account.State = AccountDisabled
-		l.account.stateMessage = ""
-	} else if wasDisabled {
-		l.account.State = initialAccountState(value, l.account.StorageState)
-		l.account.stateMessage = ""
-	}
-	l.pool.notifyLocked()
-	l.pool.mu.Unlock()
+	defer l.pool.mu.Unlock()
+	l.pool.applyConfigLocked(l.account, value)
 	return nil
+}
+
+func (p *AccountPool) applyConfigLocked(account *Account, value AccountConfig) {
+	account.Config = value
+	if !value.AddedAt.IsZero() {
+		account.AddedAt = value.AddedAt
+	}
+	p.applyEnabledLocked(account)
+}
+
+// applyEnabledLocked 按启用状态调整账户状态
+func (p *AccountPool) applyEnabledLocked(account *Account) {
+	if !account.Config.Enabled {
+		account.State = AccountDisabled
+		account.stateMessage = ""
+	} else if account.State == AccountDisabled {
+		account.State = initialAccountState(account.Config, account.StorageState, account.runtime)
+		account.stateMessage = account.runtime.Restricted
+	}
+	p.notifyLocked()
+}
+
+// updateAccountConfig 在账户存储锁内按 mutate 改写账户配置并写回磁盘，成功后在池锁内调用 applyLocked 更新内存中的配置
+func (p *AccountPool) updateAccountConfig(accountID string, mutate func(*AccountConfig) error, applyLocked func(*Account)) (*Account, error) {
+	accountID = strings.TrimSpace(accountID)
+	p.mu.Lock()
+	account := p.byID[accountID]
+	p.mu.Unlock()
+	if account == nil {
+		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, accountID)
+	}
+	account.storageMu.Lock()
+	defer account.storageMu.Unlock()
+	p.mu.Lock()
+	value := account.Config
+	p.mu.Unlock()
+	if err := mutate(&value); err != nil {
+		return nil, err
+	}
+	if err := writeAccountConfig(account.ConfigPath, value); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	applyLocked(account)
+	return account, nil
+}
+
+// SetNote 写回账户备注并立即生效，不等待账户上的在途请求
+func (p *AccountPool) SetNote(accountID string, note string) (*Account, error) {
+	note = strings.TrimSpace(note)
+	return p.updateAccountConfig(accountID, func(cfg *AccountConfig) error {
+		cfg.Note = note
+		return cfg.Validate()
+	}, func(account *Account) {
+		account.Config.Note = note
+	})
+}
+
+// SetEnabled 写回账户启用状态并立即生效，不等待账户上的在途请求
+func (p *AccountPool) SetEnabled(accountID string, enabled bool) (*Account, error) {
+	return p.updateAccountConfig(accountID, func(cfg *AccountConfig) error {
+		cfg.Enabled = enabled
+		return nil
+	}, func(account *Account) {
+		account.Config.Enabled = enabled
+		p.applyEnabledLocked(account)
+	})
+}
+
+// SetTransition 记录停用收尾、目录同步或账户保存进行到的步骤，operation 为空表示结束
+func (p *AccountPool) SetTransition(accountID string, operation AccountTransition, step AccountStep) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if account := p.byID[strings.TrimSpace(accountID)]; account != nil {
+		p.setProgressLocked(&account.transition, accountProgress{operation: operation, step: step})
+	}
+}
+
+// SetRefreshStep 记录立即刷新进入第 index 步 step，共 total 步，step 为空表示刷新结束
+func (p *AccountPool) SetRefreshStep(accountID string, step AccountStep, index, total int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if account := p.byID[strings.TrimSpace(accountID)]; account != nil {
+		next := accountProgress{step: step, index: index, total: total}
+		if step != "" {
+			next.operation = AccountRefreshing
+		}
+		p.setProgressLocked(&account.refresh, next)
+	}
+}
+
+// setProgressLocked 在操作或步骤变化时记下新进度与进入时刻并通知账户池的订阅者
+func (p *AccountPool) setProgressLocked(current *accountProgress, next accountProgress) {
+	if current.operation == next.operation && current.step == next.step {
+		return
+	}
+	next.since = time.Now()
+	*current = next
+	p.notifyLocked()
+}
+
+// ReloadStorageState 重新读取账户的认证状态
+func (p *AccountPool) ReloadStorageState(accountID string) (StorageState, error) {
+	state, _, err := p.ReloadStorageStateWithGeneration(accountID)
+	return state, err
+}
+
+// ReloadStorageStateWithGeneration 重新读取账户认证状态并原子返回对应的认证版本号
+func (p *AccountPool) ReloadStorageStateWithGeneration(accountID string) (StorageState, uint64, error) {
+	account, err := p.Account(accountID)
+	if err != nil {
+		return StorageState{}, 0, err
+	}
+	return p.reloadStorageStateWithGeneration(account)
+}
+
+// storageStatMatches 报告当前磁盘文件与已缓存元数据是否指向同一未变更文件（含 inode/FileIndex、大小与修改时间）
+func storageStatMatches(cached, current os.FileInfo) bool {
+	return cached != nil && current != nil &&
+		os.SameFile(cached, current) &&
+		current.Size() == cached.Size() &&
+		current.ModTime().Equal(cached.ModTime())
+}
+
+// cachedStorageState 在磁盘 storage-state.json 未变化时返回内存状态，否则经存储锁重读磁盘并同步缓存
+func (p *AccountPool) cachedStorageState(account *Account) (StorageState, error) {
+	if account.StoragePath == "" {
+		p.mu.Lock()
+		state := account.StorageState
+		p.mu.Unlock()
+		return state, nil
+	}
+	if info, err := os.Stat(account.StoragePath); err == nil {
+		p.mu.Lock()
+		if storageStatMatches(account.storageStatInfo, info) {
+			state := account.StorageState
+			p.mu.Unlock()
+			return state, nil
+		}
+		p.mu.Unlock()
+	}
+	return p.reloadStorageState(account)
+}
+
+// reloadStorageState 在账户存储锁内从磁盘读取认证状态并同步到池内缓存；磁盘文件仍与缓存一致时保留内存状态（避免丢弃节流期未落盘的 SIDCC）
+func (p *AccountPool) reloadStorageState(account *Account) (StorageState, error) {
+	state, _, err := p.reloadStorageStateWithGeneration(account)
+	return state, err
+}
+
+// reloadStorageStateWithGeneration 在账户存储锁内按磁盘变更同步缓存并在同一次池锁内返回状态与认证版本号
+func (p *AccountPool) reloadStorageStateWithGeneration(account *Account) (StorageState, uint64, error) {
+	account.storageMu.Lock()
+	defer account.storageMu.Unlock()
+	info, statErr := os.Stat(account.StoragePath)
+	if statErr == nil {
+		p.mu.Lock()
+		if storageStatMatches(account.storageStatInfo, info) {
+			state := account.StorageState
+			generation := account.authGeneration
+			p.mu.Unlock()
+			return state, generation, nil
+		}
+		p.mu.Unlock()
+	}
+	state, err := LoadStorageState(account.StoragePath)
+	if err != nil {
+		return StorageState{}, 0, err
+	}
+	if statErr != nil {
+		info = nil
+	}
+	p.mu.Lock()
+	account.StorageState = state
+	account.storageStatInfo = info
+	generation := account.authGeneration
+	p.mu.Unlock()
+	return state, generation, nil
 }
 
 // ReloadStorageState 在租约内重新读取认证状态
@@ -1682,19 +2365,13 @@ func (l *AccountLease) ReloadStorageState() (StorageState, error) {
 	if l.released {
 		return StorageState{}, fmt.Errorf("账户租约已释放")
 	}
-	l.account.storageMu.Lock()
-	defer l.account.storageMu.Unlock()
-	state, err := LoadStorageState(l.account.StoragePath)
-	if err != nil {
-		return StorageState{}, err
-	}
-	l.pool.mu.Lock()
-	l.account.StorageState = state
-	l.pool.mu.Unlock()
-	return state, nil
+	return l.pool.reloadStorageState(l.account)
 }
 
-// ReplaceCookies 以固定指纹浏览器当前 Cookie 替换账户最新持久状态，只有轮换 Cookie 变化且磁盘状态在 rotatingCookieWriteInterval 内写过时不写盘
+// ReplaceCookies 以固定指纹浏览器当前 Cookie 替换账户持久状态
+// 仅轮换 Cookie 变化且距上次落盘不足 rotatingCookieWriteInterval（30s）时跳过写盘
+// 租约认证代次落后，或磁盘仍有有效签名 Cookie 而新 Cookie 缺失时跳过覆写
+// 依据见 docs/protocol.md「2. SAPISID、Chrome DBSC、Cookie 与账户状态」
 func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 	if len(cookies) == 0 {
 		return nil
@@ -1706,35 +2383,60 @@ func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
-	state, err := LoadStorageState(l.account.StoragePath)
-	if err != nil {
-		return err
+	l.pool.mu.Lock()
+	stale := l.pool.byID[l.account.ID] != l.account || l.authGeneration != l.account.authGeneration
+	l.pool.mu.Unlock()
+	if stale {
+		return nil
 	}
-	if onlyRotatingCookiesChanged(state.Cookies, cookies) {
-		if info, err := os.Stat(l.account.StoragePath); err == nil && time.Since(info.ModTime()) < rotatingCookieWriteInterval {
+	info, statErr := os.Stat(l.account.StoragePath)
+	l.pool.mu.Lock()
+	cachedState := l.account.StorageState
+	cachedInfo := l.account.storageStatInfo
+	l.pool.mu.Unlock()
+	var state StorageState
+	loadedFromDisk := false
+	if statErr == nil && len(cachedState.Cookies) > 0 && storageStatMatches(cachedInfo, info) {
+		state = cachedState
+	} else {
+		var err error
+		state, err = LoadStorageState(l.account.StoragePath)
+		if err != nil {
+			return err
+		}
+		loadedFromDisk = true
+	}
+	now := time.Now()
+	if hasValidSigningCookies(state, now) && !hasValidSigningCookies(StorageState{Cookies: cookies}, now) {
+		return nil
+	}
+	if !state.needsMarkDeviceBound() && onlyRotatingCookiesChanged(state.Cookies, cookies) {
+		if statErr == nil && time.Since(info.ModTime()) < rotatingCookieWriteInterval {
+			if loadedFromDisk {
+				l.pool.mu.Lock()
+				if !storageStatMatches(l.account.storageStatInfo, info) {
+					l.account.StorageState = state
+					l.account.storageStatInfo = info
+				}
+				l.pool.mu.Unlock()
+			}
 			return nil
 		}
 	}
+	hadBound := state.HasBoundSessionCookie()
 	state.Cookies = append([]StateCookie(nil), cookies...)
+	if hadBound || state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
+	}
 	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
 		return err
 	}
+	writtenInfo, _ := os.Stat(l.account.StoragePath)
 	l.pool.mu.Lock()
 	l.account.StorageState = state
+	l.account.storageStatInfo = writtenInfo
 	l.pool.mu.Unlock()
 	return nil
-}
-
-// BindResource 将资源固定到当前租约账户
-func (l *AccountLease) BindResource(resourceID string, kind string) error {
-	l.operation.Lock()
-	defer l.operation.Unlock()
-	if l.released {
-		return fmt.Errorf("账户租约已释放")
-	}
-	l.account.storageMu.Lock()
-	defer l.account.storageMu.Unlock()
-	return l.pool.BindResourceKind(resourceID, l.account.ID, kind)
 }
 
 // BindVideoOperation 保存视频任务账户与公开对象元数据
@@ -1795,52 +2497,250 @@ func (l *AccountLease) ReplaceResource(previousResourceID string, resourceID str
 }
 
 // MergeSetCookieHeaders 将响应 Cookie 合并到账户最新持久状态
-func (l *AccountLease) MergeSetCookieHeaders(headers []string, requestURL string, now time.Time) error {
-	l.operation.Lock()
-	defer l.operation.Unlock()
-	if l.released {
-		return fmt.Errorf("账户租约已释放")
-	}
-	l.account.storageMu.Lock()
-	defer l.account.storageMu.Unlock()
-	state, err := LoadStorageState(l.account.StoragePath)
+func (p *AccountPool) MergeSetCookieHeaders(accountID string, headers []string, requestURL string, now time.Time) error {
+	account, err := p.Account(accountID)
 	if err != nil {
 		return err
 	}
+	_, err = p.mergeSetCookieHeadersFor(account, false, 0, headers, requestURL, now)
+	return err
+}
+
+// MergeSetCookieHeadersForGeneration 仅在账户认证版本号仍等于 expectedGeneration 时把响应 Cookie 合并到账户状态，返回是否已应用
+func (p *AccountPool) MergeSetCookieHeadersForGeneration(accountID string, expectedGeneration uint64, headers []string, requestURL string, now time.Time) (bool, error) {
+	account, err := p.Account(accountID)
+	if err != nil {
+		return false, err
+	}
+	return p.mergeSetCookieHeadersFor(account, true, expectedGeneration, headers, requestURL, now)
+}
+
+// mergeSetCookieHeadersFor 在 storageMu 内合并响应 Set-Cookie 并按需落盘
+// 仅轮换 SIDCC 类 Cookie 且距上次落盘不足 rotatingCookieWriteInterval（30s）时仅更新内存，磁盘未变时复用内存状态
+// checkGeneration 为真且账户已替换或认证代次落后时跳过写回并返回 applied=false
+func (p *AccountPool) mergeSetCookieHeadersFor(account *Account, checkGeneration bool, expectedGeneration uint64, headers []string, requestURL string, now time.Time) (bool, error) {
+	account.storageMu.Lock()
+	defer account.storageMu.Unlock()
+	if checkGeneration {
+		p.mu.Lock()
+		stale := p.byID[account.ID] != account || account.authGeneration != expectedGeneration
+		p.mu.Unlock()
+		if stale {
+			return false, nil
+		}
+	}
+	info, statErr := os.Stat(account.StoragePath)
+	var state StorageState
+	var before []StateCookie
+	var cachedInfo os.FileInfo
+	p.mu.Lock()
+	if statErr == nil && storageStatMatches(account.storageStatInfo, info) {
+		state = account.StorageState
+		cachedInfo = account.storageStatInfo
+	}
+	p.mu.Unlock()
+	if cachedInfo != nil {
+		before = state.Cookies
+		state.Cookies = append([]StateCookie(nil), before...)
+	} else {
+		loaded, err := LoadStorageState(account.StoragePath)
+		if err != nil {
+			return false, err
+		}
+		state = loaded
+		before = append([]StateCookie(nil), state.Cookies...)
+		if statErr == nil {
+			cachedInfo = info
+		}
+	}
+	hadBound := state.HasBoundSessionCookie()
 	if err := state.MergeSetCookieHeaders(headers, requestURL, now); err != nil {
+		return false, err
+	}
+	markedBound := (hadBound || state.HasBoundSessionCookie()) && state.MarkDeviceBound()
+	writeDisk := true
+	if !markedBound && onlyRotatingCookiesChanged(before, state.Cookies) {
+		if statErr == nil && time.Since(info.ModTime()) < rotatingCookieWriteInterval {
+			writeDisk = false
+		}
+	}
+	if writeDisk {
+		if err := WriteStorageState(account.StoragePath, state); err != nil {
+			return false, err
+		}
+		cachedInfo, _ = os.Stat(account.StoragePath)
+	}
+	p.mu.Lock()
+	account.StorageState = state
+	account.storageStatInfo = cachedInfo
+	p.mu.Unlock()
+	return true, nil
+}
+
+// StorageStateSnapshot 返回账户最新认证状态（磁盘变更时自动重载）与当前认证版本号，账户不存在时 ok 为 false
+func (p *AccountPool) StorageStateSnapshot(accountID string) (StorageState, uint64, bool) {
+	account, err := p.Account(accountID)
+	if err != nil {
+		return StorageState{}, 0, false
+	}
+	_, _ = p.cachedStorageState(account)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.byID[account.ID] != account {
+		return StorageState{}, 0, false
+	}
+	return account.StorageState, account.authGeneration, true
+}
+
+// MarkDeviceBound 持久化账户的设备绑定会话标记并同步到池内缓存，已带 Chrome OAuth 材料或已标记时直接返回
+func (p *AccountPool) MarkDeviceBound(accountID string) error {
+	account, err := p.Account(accountID)
+	if err != nil {
 		return err
 	}
-	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
+	account.storageMu.Lock()
+	defer account.storageMu.Unlock()
+	info, statErr := os.Stat(account.StoragePath)
+	var state StorageState
+	var matched bool
+	p.mu.Lock()
+	if statErr == nil && storageStatMatches(account.storageStatInfo, info) {
+		state = account.StorageState
+		matched = true
+	}
+	p.mu.Unlock()
+	if !matched {
+		loaded, err := LoadStorageState(account.StoragePath)
+		if err != nil {
+			return err
+		}
+		state = loaded
+	}
+	if !state.MarkDeviceBound() {
+		return nil
+	}
+	if err := WriteStorageState(account.StoragePath, state); err != nil {
 		return err
 	}
-	l.pool.mu.Lock()
-	l.account.StorageState = state
-	l.pool.mu.Unlock()
+	writtenInfo, _ := os.Stat(account.StoragePath)
+	p.mu.Lock()
+	account.StorageState = state
+	account.storageStatInfo = writtenInfo
+	p.mu.Unlock()
 	return nil
 }
 
-// Release 释放账户文件和进程内租约
+// MergeSetCookieHeaders 将响应 Cookie 合并到账户最新持久状态，租约认证版本号落后于最新认证刷新时跳过写回
+func (l *AccountLease) MergeSetCookieHeaders(headers []string, requestURL string, now time.Time) error {
+	_, err := l.MergeSetCookieHeadersChecked(headers, requestURL, now)
+	return err
+}
+
+// MergeSetCookieHeadersChecked 将响应 Cookie 合并到账户最新持久状态并返回是否已应用，租约认证版本号落后时跳过并返回 false
+func (l *AccountLease) MergeSetCookieHeadersChecked(headers []string, requestURL string, now time.Time) (bool, error) {
+	l.operation.Lock()
+	defer l.operation.Unlock()
+	if l.released {
+		return false, fmt.Errorf("账户租约已释放")
+	}
+	return l.pool.mergeSetCookieHeadersFor(l.account, true, l.authGeneration, headers, requestURL, now)
+}
+
+// Release 归还账户槽位并按需释放文件锁，存在未结束的 Retain 时推迟到最后一次释放生效
 func (l *AccountLease) Release() error {
-	l.once.Do(func() {
+	l.operation.Lock()
+	defer l.operation.Unlock()
+	if l.holds > 0 {
+		l.releaseDeferred = true
+		return nil
+	}
+	l.releaseLocked()
+	return l.err
+}
+
+// ProofDone 记录生成租约已取完 proof，账户不再为它排队取 proof
+func (l *AccountLease) ProofDone() {
+	l.pool.mu.Lock()
+	l.finishProofLocked()
+	l.pool.mu.Unlock()
+}
+
+// finishProofLocked 结束租约对账户 pendingProofs 的计数，调用方持有 pool.mu
+func (l *AccountLease) finishProofLocked() {
+	if l.proofPending {
+		l.proofPending = false
+		l.account.pendingProofs--
+	}
+}
+
+// WithoutPendingProofs 返回 accountIDs 中没有生成租约在等待或生成 proof 的账户，保持原顺序
+func (p *AccountPool) WithoutPendingProofs(accountIDs []string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	idle := make([]string, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if account := p.byID[accountID]; account == nil || account.pendingProofs == 0 {
+			idle = append(idle, accountID)
+		}
+	}
+	return idle
+}
+
+// Retain 让租约在返回的函数调用前保持占用，期间的 Release 推迟到该函数调用时生效
+func (l *AccountLease) Retain() func() error {
+	l.operation.Lock()
+	l.holds++
+	l.operation.Unlock()
+	return func() error {
 		l.operation.Lock()
 		defer l.operation.Unlock()
-		l.released = true
-		l.pool.mu.Lock()
-		if l.exclusive {
-			l.account.exclusive = false
-		} else if l.account.active > 0 {
-			l.account.active--
+		l.holds--
+		if l.holds == 0 && l.releaseDeferred {
+			l.releaseLocked()
 		}
-		if l.account.active == 0 && !l.account.exclusive && l.account.authRefreshers == 0 && l.account.leaseLock != nil {
-			if err := l.account.leaseLock.Unlock(); err != nil {
-				l.err = err
-			}
-			l.account.leaseLock = nil
+		return l.err
+	}
+}
+
+// AfterRelease 在租约归还后于后台执行 run，租约已归还时立即在后台执行
+func (l *AccountLease) AfterRelease(run func()) {
+	l.operation.Lock()
+	defer l.operation.Unlock()
+	if l.released {
+		go run()
+		return
+	}
+	l.afterRelease = append(l.afterRelease, run)
+}
+
+// releaseLocked 归还租约占用的账户名额并在后台执行 afterRelease，调用方持有 operation，已归还时不重复归还
+func (l *AccountLease) releaseLocked() {
+	if l.released {
+		return
+	}
+	l.released = true
+	for _, run := range l.afterRelease {
+		go run()
+	}
+	l.afterRelease = nil
+	l.pool.mu.Lock()
+	l.finishProofLocked()
+	if l.exclusive {
+		l.account.exclusive = false
+	} else if l.account.active > 0 {
+		l.account.active--
+	}
+	if l.channel == ChannelAssistant && !l.assistantDone {
+		l.account.assistantBusy = false
+	}
+	if l.account.active == 0 && !l.account.exclusive && l.account.authRefreshers == 0 && l.account.leaseLock != nil {
+		if err := l.account.leaseLock.Unlock(); err != nil {
+			l.err = err
 		}
-		l.pool.notifyLocked()
-		l.pool.mu.Unlock()
-	})
-	return l.err
+		l.account.leaseLock = nil
+	}
+	l.pool.notifyLocked()
+	l.pool.mu.Unlock()
 }
 
 // SetCatalog 替换账户的权益等级与实时模型目录
@@ -1868,19 +2768,43 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 				}
 			}
 		}
+		if tierChanged {
+			for scope, state := range runtimeState.Cooldowns {
+				switch {
+				case strings.HasPrefix(state.Reason, ShortLimitKind+": "):
+					delete(runtimeState.Cooldowns, scope)
+					runtimeChanged = true
+				case state.Fallback != nil && strings.HasPrefix(state.Fallback.Reason, ShortLimitKind+": "):
+					state.Fallback = nil
+					runtimeState.Cooldowns[scope] = state
+					runtimeChanged = true
+				}
+			}
+		}
 		runtimeState.BenefitTier = tier
 		runtimeState.CatalogFingerprint = fingerprint
+		if runtimeState.Restricted != "" && !verificationRestriction(runtimeState.Restricted) {
+			runtimeState.Restricted = ""
+			runtimeChanged = true
+		}
+		restricted := runtimeState.Restricted
 		return runtimeChanged, func(account *Account) {
 			if (firstCatalog || tierChanged || catalogChanged) && account.modelAccessGeneration == previousGeneration {
 				account.modelAccessGeneration++
 			}
 			account.BenefitTier = tier
-			account.Models = cloneModels(models)
+			if isSharedModelSlice(models) {
+				account.Models = models
+			} else {
+				account.Models = cloneModels(models)
+			}
 			account.catalogErr = nil
 			account.initializedAt = time.Now()
-			if account.State == AccountUnavailable {
-				account.State = AccountReady
-				account.stateMessage = ""
+			switch {
+			case restricted != "" && account.Config.Enabled:
+				account.State, account.stateMessage = AccountRestricted, restricted
+			case account.State == AccountUnavailable || account.State == AccountRestricted:
+				account.State, account.stateMessage = AccountReady, ""
 			}
 		}, nil
 	})
@@ -1943,15 +2867,14 @@ func (p *AccountPool) MarkModelAccessVerifiedIfGeneration(
 	canonicalModelID := canonicalAccountModelID(account, modelID)
 	current := account.runtime.ModelAccess[canonicalModelID]
 	_, cooling := account.runtime.Cooldowns[canonicalModelID]
-	globalAccess := account.runtime.ModelAccess[globalCooldownKey]
 	_, globalCooling := account.runtime.Cooldowns[globalCooldownKey]
-	unchanged := generation == account.modelAccessGeneration && current.State == ModelAccessVerified &&
-		!cooling && !current.CheckedAt.Before(checkedAt) && !globalCooling &&
-		!globalAccess.CheckedAt.Before(checkedAt)
-	p.mu.Unlock()
-	if unchanged {
+	if generation == account.modelAccessGeneration && current.State == ModelAccessVerified && !cooling && !globalCooling {
+		account.deferVerified(generation, canonicalModelID, checkedAt)
+		account.deferVerified(generation, globalCooldownKey, checkedAt)
+		p.mu.Unlock()
 		return false, nil
 	}
+	p.mu.Unlock()
 	changed := false
 	_, err := p.updateRuntime(accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
 		if generation != account.modelAccessGeneration {
@@ -1991,6 +2914,48 @@ func (p *AccountPool) MarkModelAccessVerifiedIfGeneration(
 		return false, err
 	}
 	return changed, nil
+}
+
+// deferVerified 在内存中推进已验证模型的成功检查时间，留到下一次写回 runtime-state 时一并写入
+func (account *Account) deferVerified(generation uint64, key string, checkedAt time.Time) {
+	if account.verifiedGeneration != generation {
+		account.verifiedAt, account.verifiedGeneration = nil, generation
+	}
+	if account.verifiedAt == nil {
+		account.verifiedAt = map[string]time.Time{}
+	}
+	if checkedAt.After(account.verifiedAt[key]) {
+		account.verifiedAt[key] = checkedAt
+	}
+}
+
+// applyVerified 把内存中较新的成功检查时间并入读出的运行状态，返回是否改变了检查时间以外的状态
+func (account *Account) applyVerified(runtimeState *accountRuntimeState) bool {
+	if account.verifiedGeneration != account.modelAccessGeneration {
+		account.verifiedAt = nil
+		return false
+	}
+	changed := false
+	for key, checkedAt := range account.verifiedAt {
+		access := runtimeState.ModelAccess[key]
+		if access.CheckedAt.After(checkedAt) {
+			continue
+		}
+		if _, exists := runtimeState.Cooldowns[key]; exists {
+			delete(runtimeState.Cooldowns, key)
+			changed = true
+		}
+		if key != globalCooldownKey && access.State != ModelAccessVerified {
+			access.State = ModelAccessVerified
+			changed = true
+		}
+		access.CheckedAt = checkedAt
+		if runtimeState.ModelAccess == nil {
+			runtimeState.ModelAccess = map[string]ModelAccess{}
+		}
+		runtimeState.ModelAccess[key] = access
+	}
+	return changed
 }
 
 // ResetModelAccess 清空账户的实测模型资格
@@ -2034,38 +2999,203 @@ func (p *AccountPool) CandidateStatesForScope(
 	return result
 }
 
-// PreferWarmPool 按权益分层轮选初始热账户
-func (p *AccountPool) PreferWarmPool(accountIDs []string) []string {
-	type warmCandidate struct {
-		id       string
-		coverage int
-	}
+// ByBenefitTier 把账户按权益从高到低稳定排序，同权益保持传入顺序
+func (p *AccountPool) ByBenefitTier(accountIDs []string) []string {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	priority := func(accountID string) int {
+		if account := p.byID[accountID]; account != nil {
+			return benefitTierPriority(account.BenefitTier)
+		}
+		return -1
+	}
+	ordered := slices.Clone(accountIDs)
+	slices.SortStableFunc(ordered, func(left, right string) int {
+		return priority(right) - priority(left)
+	})
+	return ordered
+}
+
+// SeedUsage 把启动或换代时从请求账本读回的最近使用时间与当日请求数注入账户池
+func (p *AccountPool) SeedUsage(seed AccountUsageSeed) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	byLabel := make(map[string]*Account, len(p.accounts))
+	for _, account := range p.accounts {
+		if label := strings.TrimSpace(account.Config.Label); label != "" {
+			if _, exists := byLabel[label]; !exists {
+				byLabel[label] = account
+			}
+		}
+	}
+	resolve := func(name string) *Account {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil
+		}
+		if account := p.byID[name]; account != nil {
+			return account
+		}
+		return byLabel[name]
+	}
+	for _, entry := range seed.Entries {
+		account := resolve(entry.Account)
+		if account == nil || entry.LastUsed.IsZero() {
+			continue
+		}
+		at := entry.LastUsed.UTC()
+		if at.After(account.LastUsed) {
+			account.LastUsed = at
+		}
+		if at.After(p.lastPickTime) {
+			p.lastPickTime = at
+		}
+		scope := strings.TrimPrefix(strings.TrimSpace(entry.Model), "models/")
+		if scope == "" {
+			continue
+		}
+		channel := Channel(strings.TrimSpace(string(entry.Channel)))
+		if channel == "" {
+			channel = ChannelPlayground
+		}
+		byPair := p.lastUsed[scope]
+		if byPair == nil {
+			byPair = make(map[channelUseKey]time.Time)
+			p.lastUsed[scope] = byPair
+		}
+		key := channelUseKey{accountID: account.ID, channel: channel}
+		if at.After(byPair[key]) {
+			byPair[key] = at
+		}
+	}
+	if !seed.QuotaDayStart.IsZero() && len(seed.QuotaDayRequests) > 0 {
+		totals := make(map[string]int64, len(seed.QuotaDayRequests))
+		for name, count := range seed.QuotaDayRequests {
+			if count <= 0 {
+				continue
+			}
+			if account := resolve(name); account != nil {
+				totals[account.ID] += count
+			}
+		}
+		for accountID, count := range totals {
+			account := p.byID[accountID]
+			if !account.quotaDayStart.Equal(seed.QuotaDayStart) {
+				account.quotaDayStart = seed.QuotaDayStart
+				account.quotaDayRequests = count
+			} else if count > account.quotaDayRequests {
+				account.quotaDayRequests = count
+			}
+		}
+	}
+}
+
+// accountGenerateCoverage 返回账户目录中可调用 generateContent 的模型数，与逐个模型调用 SupportsMethod 的结果相同
+func accountGenerateCoverage(account *Account) int {
+	// verdict 记录按目录顺序第一个能决定结果的模型对其 ID 与别名的判定，1 为支持，-1 为不支持，没有记录表示还没有决定
+	verdict := make(map[string]int8, len(account.Models))
+	record := func(key string, result int8) {
+		if _, decided := verdict[key]; !decided {
+			verdict[key] = result
+		}
+	}
+	for i := range account.Models {
+		model := &account.Models[i]
+		result := int8(-1)
+		if modelAllowedByTier(*model, account.BenefitTier) {
+			if !hasMethod(*model, "generateContent") {
+				continue
+			}
+			result = 1
+		}
+		record(model.ID, result)
+		for _, alias := range model.CapabilityOptions["aliases"] {
+			record(alias, result)
+		}
+	}
+	coverage := 0
+	for i := range account.Models {
+		if verdict[strings.TrimPrefix(strings.TrimSpace(account.Models[i].ID), "models/")] == 1 {
+			coverage++
+		}
+	}
+	return coverage
+}
+
+// PreferWarmPool 按权益分层轮选初始热账户，优先热账户较少的权益层
+// 同层按模型覆盖度降序，round-robin 次按当日请求数与最久未用优先，fill-first 按 ACCOUNT_ORDER 排序
+func (p *AccountPool) PreferWarmPool(accountIDs []string, warm []string) []string {
+	type warmCandidate struct {
+		id               string
+		coverage         int
+		quotaDayRequests int64
+		lastUsed         time.Time
+	}
+	today := QuotaDayStart(time.Now())
+	p.mu.Lock()
+	roundRobin := p.routingStrategy == "round-robin"
+	warmByPriority := make(map[int]int)
+	for _, accountID := range warm {
+		if account := p.byID[accountID]; account != nil {
+			warmByPriority[benefitTierPriority(account.BenefitTier)]++
+		}
+	}
 	groups := make(map[int][]warmCandidate)
 	for _, accountID := range accountIDs {
 		account := p.byID[accountID]
 		if account == nil {
 			continue
 		}
-		coverage := 0
-		for _, model := range account.Models {
-			if account.SupportsMethod(model.ID, "generateContent") {
-				coverage++
-			}
+		coverage := accountGenerateCoverage(account)
+		requests := int64(0)
+		if account.quotaDayStart.Equal(today) {
+			requests = account.quotaDayRequests
 		}
 		priority := benefitTierPriority(account.BenefitTier)
-		groups[priority] = append(groups[priority], warmCandidate{id: accountID, coverage: coverage})
+		groups[priority] = append(groups[priority], warmCandidate{
+			id:               accountID,
+			coverage:         coverage,
+			quotaDayRequests: requests,
+			lastUsed:         account.LastUsed,
+		})
 	}
 	p.mu.Unlock()
 	priorities := make([]int, 0, len(groups))
 	for priority, candidates := range groups {
 		priorities = append(priorities, priority)
 		sort.SliceStable(candidates, func(left int, right int) bool {
-			return candidates[left].coverage > candidates[right].coverage
+			if candidates[left].coverage != candidates[right].coverage {
+				return candidates[left].coverage > candidates[right].coverage
+			}
+			if !roundRobin {
+				return false
+			}
+			if candidates[left].quotaDayRequests != candidates[right].quotaDayRequests {
+				return candidates[left].quotaDayRequests < candidates[right].quotaDayRequests
+			}
+			if diff := compareLastUsed(candidates[left].lastUsed, candidates[right].lastUsed); diff != 0 {
+				return diff < 0
+			}
+			return candidates[left].id < candidates[right].id
 		})
 		groups[priority] = candidates
 	}
-	sort.Ints(priorities)
+	sort.Slice(priorities, func(left, right int) bool {
+		leftP, rightP := priorities[left], priorities[right]
+		if warmByPriority[leftP] != warmByPriority[rightP] {
+			return warmByPriority[leftP] < warmByPriority[rightP]
+		}
+		if roundRobin {
+			leftTop, rightTop := groups[leftP][0], groups[rightP][0]
+			if leftTop.quotaDayRequests != rightTop.quotaDayRequests {
+				return leftTop.quotaDayRequests < rightTop.quotaDayRequests
+			}
+			if diff := compareLastUsed(leftTop.lastUsed, rightTop.lastUsed); diff != 0 {
+				return diff < 0
+			}
+		}
+		return leftP < rightP
+	})
 	result := make([]string, 0, len(accountIDs))
 	for len(result) < len(accountIDs) {
 		added := false
@@ -2082,10 +3212,17 @@ func (p *AccountPool) PreferWarmPool(accountIDs []string) []string {
 			break
 		}
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.routingStrategy != "round-robin" {
+		sort.SliceStable(result, func(left int, right int) bool {
+			return p.accountRankLocked(result[left]) < p.accountRankLocked(result[right])
+		})
+	}
 	return result
 }
 
-// MarkCooldownIfGeneration 保存当前目录版本下的作用域冷却
+// MarkCooldownIfGeneration 保存当前目录版本下的作用域冷却，同范围已有更晚恢复的冷却时保留它
 func (p *AccountPool) MarkCooldownIfGeneration(
 	accountID string,
 	modelAccessScope string,
@@ -2097,52 +3234,31 @@ func (p *AccountPool) MarkCooldownIfGeneration(
 	if !until.After(time.Now()) {
 		return fmt.Errorf("冷却期限必须在未来")
 	}
-	checkedAt = checkedAt.UTC()
-	if checkedAt.IsZero() {
-		return fmt.Errorf("冷却检查时间不能为空")
-	}
-	modelAccessScope = strings.TrimSpace(modelAccessScope)
-	if modelAccessScope == "" {
-		modelAccessScope = globalCooldownKey
-	}
-	_, err := p.updateRuntime(accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
-		if generation != account.modelAccessGeneration {
-			return false, nil, nil
-		}
-		modelAccessScope = canonicalAccountModelID(account, modelAccessScope)
-		currentAccess := runtimeState.ModelAccess[modelAccessScope]
-		if !currentAccess.CheckedAt.Before(checkedAt) {
-			return false, nil, nil
-		}
-		next := CooldownState{Until: until.UTC(), Reason: reason}
-		currentAccess.CheckedAt = checkedAt
-		runtimeState.ModelAccess[modelAccessScope] = currentAccess
-		runtimeState.Cooldowns[modelAccessScope] = next
-		return true, nil, nil
-	})
+	_, _, err := p.MarkQuotaCooldownIfGeneration(accountID, modelAccessScope, generation, checkedAt, QuotaCooldown{Until: until, Reason: reason})
 	return err
 }
 
-// MarkQuotaCooldownIfGeneration 保存当前目录版本下的额度冷却，返回实际生效的冷却期限；递增冷却被较新结果跳过时返回零值
+// MarkQuotaCooldownIfGeneration 保存当前目录版本下 checkedAt 时刻的额度冷却，返回生效恢复时刻与是否变化
+// 规则：递增冷却基于同范围上次冷却计算；同范围已有更晚恢复或相差不足 1 分钟的套餐限额冷却时保留原冷却
+// 套餐或每日限额冷却期间收到其他额度失败时仅写入 Fallback 以冷却回退选号；记录早于已存检查时间时返回零值时刻
 func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 	accountID string,
 	modelAccessScope string,
 	generation uint64,
 	checkedAt time.Time,
 	cooldown QuotaCooldown,
-) (time.Time, error) {
-	if !cooldown.Escalate {
-		return cooldown.Until, p.MarkCooldownIfGeneration(accountID, modelAccessScope, generation, checkedAt, cooldown.Until, cooldown.Reason)
-	}
+) (time.Time, bool, error) {
 	checkedAt = checkedAt.UTC()
 	if checkedAt.IsZero() {
-		return time.Time{}, fmt.Errorf("冷却检查时间不能为空")
+		return time.Time{}, false, fmt.Errorf("冷却检查时间不能为空")
 	}
 	modelAccessScope = strings.TrimSpace(modelAccessScope)
 	if modelAccessScope == "" {
 		modelAccessScope = globalCooldownKey
 	}
 	var until time.Time
+	changed := false
+	applied := false
 	_, err := p.updateRuntime(accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
 		if generation != account.modelAccessGeneration {
 			return false, nil, nil
@@ -2152,15 +3268,54 @@ func (p *AccountPool) MarkQuotaCooldownIfGeneration(
 		if !currentAccess.CheckedAt.Before(checkedAt) {
 			return false, nil, nil
 		}
+		now := time.Now()
 		previous, exists := runtimeState.Cooldowns[modelAccessScope]
-		next := planLimitCooldown(previous, exists, time.Now(), cooldown.Reason)
+		// layered 表示回退选号在套餐限额或每日限额冷却期间收到其他额度失败，按 previous.Fallback 计算回退选号的冷却
+		layered := exists && previous.Active(now) && RequestQuotaCooldown(previous.Reason) && !RequestQuotaCooldown(cooldown.Reason)
+		base, baseExists := previous, exists
+		if layered {
+			base, baseExists = CooldownState{}, previous.Fallback != nil
+			if baseExists {
+				base = *previous.Fallback
+			}
+		}
+		next := CooldownState{Until: cooldown.Until.UTC(), Reason: cooldown.Reason}
+		switch {
+		case cooldown.Escalate && strings.HasPrefix(cooldown.Reason, AccountRejectionKind) && !(baseExists && strings.HasPrefix(base.Reason, AccountRejectionKind)):
+			next = CooldownState{Until: now.UTC(), Reason: cooldown.Reason}
+		case cooldown.Escalate:
+			next = planLimitCooldown(base, baseExists, now, cooldown.Reason)
+		}
+		if baseExists && base.Active(now) && (!next.Until.After(base.Until) || samePlanWindow(base, next)) {
+			next = base
+		}
+		if RequestQuotaCooldown(cooldown.Reason) {
+			next = next.withRejection(previous, cooldown.RequestSize, now)
+		}
 		until = next.Until
+		if layered && next.Until.Before(previous.Until) {
+			changed = !baseExists || !next.Until.Equal(base.Until)
+			fallback := next
+			previous.Fallback = &fallback
+			next = previous
+		} else {
+			if previous.Fallback != nil && previous.Fallback.Active(now) {
+				next.Fallback = previous.Fallback
+			}
+			changed = !exists || !next.Until.Equal(previous.Until)
+		}
 		currentAccess.CheckedAt = checkedAt
 		runtimeState.ModelAccess[modelAccessScope] = currentAccess
 		runtimeState.Cooldowns[modelAccessScope] = next
+		applied = true
 		return true, nil, nil
 	})
-	return until, err
+	if err == nil && applied && cooldown.ShouldRefreshBenefitTier() {
+		if observer := p.shortQuotaObserver.Load(); observer != nil && *observer != nil {
+			(*observer)(accountID)
+		}
+	}
+	return until, changed, err
 }
 
 // ClearCooldownIfGeneration 清除当前目录版本下的作用域冷却
@@ -2169,6 +3324,21 @@ func (p *AccountPool) ClearCooldownIfGeneration(
 	modelAccessScope string,
 	generation uint64,
 	checkedAt time.Time,
+) error {
+	return p.clearCooldownIfGeneration(accountID, modelAccessScope, generation, checkedAt, false)
+}
+
+// ClearPageCooldownIfGeneration 在账户页面载入成功后清除当前目录版本下的全局冷却，上游额度冷却保留到恢复时间
+func (p *AccountPool) ClearPageCooldownIfGeneration(accountID string, generation uint64, checkedAt time.Time) error {
+	return p.clearCooldownIfGeneration(accountID, "", generation, checkedAt, true)
+}
+
+func (p *AccountPool) clearCooldownIfGeneration(
+	accountID string,
+	modelAccessScope string,
+	generation uint64,
+	checkedAt time.Time,
+	keepQuota bool,
 ) error {
 	checkedAt = checkedAt.UTC()
 	if checkedAt.IsZero() {
@@ -2183,6 +3353,9 @@ func (p *AccountPool) ClearCooldownIfGeneration(
 			return false, nil, nil
 		}
 		modelAccessScope = canonicalAccountModelID(account, modelAccessScope)
+		if keepQuota && quotaCooldownReason(runtimeState.Cooldowns[modelAccessScope].Reason) {
+			return false, nil, nil
+		}
 		currentAccess := runtimeState.ModelAccess[modelAccessScope]
 		changed := false
 		if !currentAccess.CheckedAt.After(checkedAt) {
@@ -2336,11 +3509,6 @@ func (p *AccountPool) replaceResource(previousResourceID string, resourceID stri
 	return err
 }
 
-// UnbindResource 删除终态资源的账户映射
-func (p *AccountPool) UnbindResource(resourceID string) error {
-	return p.unbindResourceContext(context.Background(), resourceID)
-}
-
 func (p *AccountPool) unbindResourceContext(ctx context.Context, resourceID string) error {
 	p.mu.Lock()
 	accountID, exists := p.resources[resourceID]
@@ -2366,9 +3534,103 @@ func (p *AccountPool) unbindResourceContext(ctx context.Context, resourceID stri
 	return err
 }
 
+// unbindResourcesContext 在单次运行状态事务中批量解除同一账户下的多个资源绑定
+func (p *AccountPool) unbindResourcesContext(ctx context.Context, accountID string, resourceIDs []string) error {
+	_, err := p.updateRuntimeContext(ctx, accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		changed := false
+		for _, resourceID := range resourceIDs {
+			if _, exists := runtimeState.Resources[resourceID]; exists {
+				delete(runtimeState.Resources, resourceID)
+				changed = true
+			}
+		}
+		return changed, nil, nil
+	})
+	return err
+}
+
 // MarkAuthRequired 将账户标记为需要重新登录
 func (p *AccountPool) MarkAuthRequired(accountID string, reason string) error {
 	return p.setAccountState(accountID, AccountAuthRequired, reason)
+}
+
+// verificationDenial 是上游要求验证账户时的服务受限原因，官网页面与目录读取照常成功，只有生成请求返回它
+var verificationDenial = (&camoufoxnative.AccessDenial{Err: camoufoxnative.ErrAccountVerification, URL: camoufoxnative.AccountVerificationURL}).Error()
+
+func verificationRestriction(reason string) bool {
+	return reason == verificationDenial
+}
+
+// VerificationRequired 判断账户是否因上游要求验证而受限
+func (p *AccountPool) VerificationRequired(accountID string) bool {
+	return p.verificationRestricted(accountID)
+}
+
+func (p *AccountPool) verificationRestricted(accountID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[accountID]
+	return account != nil && verificationRestriction(account.runtime.Restricted)
+}
+
+// clearRestriction 解除账户的服务受限并删除 runtime-state.json 中的记录
+func (p *AccountPool) clearRestriction(accountID string) error {
+	_, err := p.updateRuntime(accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		if runtimeState.Restricted == "" {
+			return false, nil, nil
+		}
+		runtimeState.Restricted = ""
+		return true, func(account *Account) {
+			if account.State == AccountRestricted {
+				account.State, account.stateMessage = AccountReady, ""
+			}
+		}, nil
+	})
+	return err
+}
+
+// ClearAccountState 清除账户服务受限、全局冷却与需重登标记并清理 runtime-state.json 对应记录
+// 各模型冷却保留，已启用账户恢复为 AccountReady
+func (p *AccountPool) ClearAccountState(accountID string) error {
+	_, err := p.updateRuntime(accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		_, cooling := runtimeState.Cooldowns[globalCooldownKey]
+		changed := runtimeState.Restricted != "" || cooling
+		runtimeState.Restricted = ""
+		delete(runtimeState.Cooldowns, globalCooldownKey)
+		return changed, func(account *Account) {
+			if account.Config.Enabled {
+				account.State, account.stateMessage = AccountReady, ""
+				account.authCheckedAt = time.Now().UTC()
+			}
+		}, nil
+	})
+	return err
+}
+
+// MarkRestricted 将账户标为服务受限并持久化到 runtime-state.json，之后不再为该账户载入页面
+// 普通受限在目录同步成功后恢复，上游要求验证的受限仅在刷新核对生成通过后恢复
+func (p *AccountPool) MarkRestricted(accountID string, denial *camoufoxnative.AccessDenial) error {
+	reason := denial.Error()
+	_, err := p.updateRuntime(accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		changed := runtimeState.Restricted != reason
+		runtimeState.Restricted = reason
+		return changed, func(account *Account) {
+			if account.Config.Enabled {
+				account.State = AccountRestricted
+			}
+			account.stateMessage = reason
+		}, nil
+	})
+	return err
+}
+
+// RestrictionDenial 返回错误中 Google 拒绝该账户本身使用 AI Studio 的原因，出口地区不受支持与其他错误返回 nil
+func RestrictionDenial(err error) *camoufoxnative.AccessDenial {
+	var denial *camoufoxnative.AccessDenial
+	if !errors.As(err, &denial) || errors.Is(denial, camoufoxnative.ErrRegionNotSupported) {
+		return nil
+	}
+	return denial
 }
 
 // recordCatalogFailure 记录账户最近一次权益或目录读取失败的原因
@@ -2377,6 +3639,7 @@ func (p *AccountPool) recordCatalogFailure(accountID string, err error) {
 	defer p.mu.Unlock()
 	if account := p.byID[accountID]; account != nil {
 		account.catalogErr = err
+		p.notifyLocked()
 	}
 }
 
@@ -2387,11 +3650,90 @@ func (p *AccountPool) MarkReady(accountID string) error {
 
 // Status 返回账户池的脱敏状态
 func (p *AccountPool) Status() []AccountStatus {
+	return p.status("", false)
+}
+
+// AdminStatus 返回账户池的脱敏状态，每个账户带有按选号的同一判定可以调用的模型，供管理端显示
+func (p *AccountPool) AdminStatus() []AccountStatus {
+	return p.status("", true)
+}
+
+// AdminAccountStatus 返回单个账户的脱敏状态，带有按选号的同一判定可以调用的模型，供管理端单账户接口使用
+func (p *AccountPool) AdminAccountStatus(accountID string) (AccountStatus, bool) {
+	statuses := p.status(accountID, true)
+	if len(statuses) == 0 {
+		return AccountStatus{}, false
+	}
+	return statuses[0], true
+}
+
+// sortedModelIDsLocked 返回账户模型与已迁移模型的只读共享有序 ID 切片，底层切片未变时复用缓存；调用方不得修改返回切片
+func (account *Account) sortedModelIDsLocked() ([]string, []string) {
+	ptr := unsafe.SliceData(account.Models)
+	n := len(account.Models)
+	if account.cachedModelIDs == nil || account.cachedModelsPtr != ptr || account.cachedModelsLen != n {
+		models := make([]string, 0, n)
+		var migrated []string
+		for i := range account.Models {
+			m := &account.Models[i]
+			models = append(models, m.ID)
+			if m.Capabilities["interaction_model"] && m.Capabilities["interaction_task"] {
+				migrated = append(migrated, m.ID)
+			}
+		}
+		slices.Sort(models)
+		slices.Sort(migrated)
+		account.cachedModelsPtr = ptr
+		account.cachedModelsLen = n
+		account.cachedModelIDs = models
+		account.cachedMigrated = migrated
+	}
+	return account.cachedModelIDs, account.cachedMigrated
+}
+
+// deviceBoundLocked 返回账户是否处于设备绑定会话，认证代数与凭据切片未变时复用缓存；调用方须持有 pool.mu
+func (account *Account) deviceBoundLocked() bool {
+	cookiesPtr := unsafe.SliceData(account.StorageState.Cookies)
+	cookiesLen := len(account.StorageState.Cookies)
+	ext := account.StorageState.extra[authExtensionKey]
+	extPtr := unsafe.SliceData(ext)
+	extLen := len(ext)
+	if !account.cachedDeviceBoundValid ||
+		account.cachedAuthGen != account.authGeneration ||
+		account.cachedCookiesPtr != cookiesPtr ||
+		account.cachedCookiesLen != cookiesLen ||
+		account.cachedAuthExtPtr != extPtr ||
+		account.cachedAuthExtLen != extLen {
+		account.cachedDeviceBound = account.StorageState.DeviceBoundSession()
+		account.cachedAuthGen = account.authGeneration
+		account.cachedCookiesPtr = cookiesPtr
+		account.cachedCookiesLen = cookiesLen
+		account.cachedAuthExtPtr = extPtr
+		account.cachedAuthExtLen = extLen
+		account.cachedDeviceBoundValid = true
+	}
+	return account.cachedDeviceBound
+}
+
+// status 返回账户池的脱敏状态，filterID 非空时只返回该账户，withCallable 为 true 时填写目标账户的 CallableModels
+func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	targets := p.accounts
+	if filterID != "" {
+		account := p.byID[filterID]
+		if account == nil {
+			return nil
+		}
+		targets = []*Account{account}
+	}
 	now := time.Now()
-	statuses := make([]AccountStatus, 0, len(p.accounts))
-	for _, account := range p.accounts {
+	var callable map[string][]string
+	if withCallable {
+		callable = p.callableModelsLocked(targets)
+	}
+	statuses := make([]AccountStatus, 0, len(targets))
+	for _, account := range targets {
 		state := account.State
 		_, active := accountCooldown(account, "", now)
 		if !account.Config.Enabled {
@@ -2401,22 +3743,28 @@ func (p *AccountPool) Status() []AccountStatus {
 		} else if state == AccountReady && active {
 			state = AccountCooldown
 		}
-		models := make([]string, 0, len(account.Models))
-		for _, model := range account.Models {
-			models = append(models, model.ID)
-		}
-		sort.Strings(models)
+		models, migrated := account.sortedModelIDsLocked()
 		tier := account.BenefitTier.String()
 		message := account.stateMessage
 		if account.runtime.CatalogFingerprint == "" {
 			tier = "Unknown"
 		}
-		if message == "" && account.catalogErr != nil && (account.runtime.CatalogFingerprint == "" || errors.Is(account.catalogErr, camoufoxnative.ErrRegionNotSupported)) {
+		catalogError := ""
+		switch {
+		case account.catalogErr == nil:
+		case account.runtime.CatalogFingerprint != "" && !errors.Is(account.catalogErr, camoufoxnative.ErrRegionNotSupported):
+			catalogError = account.catalogErr.Error()
+		case message == "":
 			message = account.catalogErr.Error()
+		}
+		progress := account.transition
+		if progress.operation == "" {
+			progress = account.refresh
 		}
 		status := AccountStatus{
 			ID:          account.ID,
 			Label:       account.Config.Label,
+			Note:        account.Config.Note,
 			State:       state,
 			Enabled:     account.Config.Enabled,
 			Proxy:       account.Config.Proxy,
@@ -2428,7 +3776,24 @@ func (p *AccountPool) Status() []AccountStatus {
 			Cooldowns:   cloneCooldowns(account.runtime.Cooldowns),
 			Message:     message,
 			Directory:   account.Directory,
-			DeviceBound: account.StorageState.DeviceBoundSession(),
+
+			Transition:           progress.operation,
+			TransitionStep:       progress.step,
+			TransitionIndex:      progress.index,
+			TransitionTotal:      progress.total,
+			TransitionSince:      progress.since,
+			CatalogError:         catalogError,
+			ActiveRequests:       account.active,
+			CatalogSyncedAt:      account.catalogSyncedAt,
+			HiddenDiscovered:     account.hiddenDiscovered,
+			HiddenModels:         len(account.hiddenModels),
+			VerificationRequired: state == AccountRestricted && verificationRestriction(account.runtime.Restricted),
+			DeviceBoundSession:   account.deviceBoundLocked(),
+			MigratedModels:       migrated,
+			CallableModels:       callable[account.ID],
+		}
+		if !account.AddedAt.IsZero() {
+			status.AddedAt = timePointer(account.AddedAt)
 		}
 		if !account.LastUsed.IsZero() {
 			status.LastUsed = timePointer(account.LastUsed)
@@ -2444,10 +3809,10 @@ func (p *AccountPool) ClassifyCandidates(
 	selection AccountSelection,
 	warmAccountIDs []string,
 ) (AccountCandidateGroups, error) {
-	selection = p.keyScopedSelection(ctx, selection)
+	selection = p.ScopedSelection(ctx, selection)
 	selection.ModelID = strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
 	if selection.ResourceID != "" {
-		if err := p.refreshResource(ctx, selection.ResourceID); err != nil {
+		if err := p.refreshSelectionResource(ctx, selection); err != nil {
 			return AccountCandidateGroups{}, err
 		}
 	}
@@ -2487,7 +3852,7 @@ func (p *AccountPool) classifyCandidatesLocked(
 			return AccountCandidateGroups{}, fmt.Errorf("%w: %s", ErrModelNotFound, modelID)
 		}
 		if selection.Method != "" && !p.hasModelMethodLocked(modelID, selection.Method) {
-			return AccountCandidateGroups{}, fmt.Errorf("%w: 模型 %s 不支持 %s", ErrModelNotFound, modelID, selection.Method)
+			return AccountCandidateGroups{}, &modelMethodError{Model: modelID, Method: selection.Method}
 		}
 		if err := p.modelAccessErrorLocked(selection); err != nil {
 			return AccountCandidateGroups{}, err
@@ -2521,14 +3886,15 @@ func (p *AccountPool) classifyCandidatesLocked(
 			continue
 		}
 		_, isWarm := warm[account.ID]
+		assistantBusy := p.assistantBusyLocked(account, selection)
 		switch {
-		case isWarm && !account.exclusive && account.exclusiveWaiters == 0 && account.authRefreshers == 0 && account.active == 0:
+		case isWarm && !assistantBusy && !account.exclusive && account.exclusiveWaiters == 0 && account.authRefreshers == 0 && account.active == 0:
 			groups.WarmReady = append(groups.WarmReady, account.ID)
-		case isWarm && !account.exclusive && account.exclusiveWaiters == 0 && account.authRefreshers == 0 && account.active < p.perAccountConcurrency:
+		case isWarm && !assistantBusy && !account.exclusive && account.exclusiveWaiters == 0 && account.authRefreshers == 0 && account.active < p.perAccountConcurrency:
 			groups.WarmAvailable = append(groups.WarmAvailable, account.ID)
 		case isWarm:
 			groups.WarmBusy = append(groups.WarmBusy, account.ID)
-		case account.exclusive || account.exclusiveWaiters > 0 || account.authRefreshers > 0 || account.active > 0:
+		case assistantBusy || account.exclusive || account.exclusiveWaiters > 0 || account.authRefreshers > 0 || account.active > 0:
 			groups.StandbyBusy = append(groups.StandbyBusy, account.ID)
 		default:
 			groups.StandbyReady = append(groups.StandbyReady, account.ID)
@@ -2545,9 +3911,36 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 	waitable := false
 	var earliest time.Time
 	candidates := p.channelCandidatesLocked(indices, selection)
-	sort.SliceStable(candidates, func(left, right int) bool {
-		return p.accounts[candidates[left].index].ID == selection.PreferredAccountID && p.accounts[candidates[right].index].ID != selection.PreferredAccountID
-	})
+	if selection.IgnoreQuotaCooldown {
+		sort.SliceStable(candidates, func(left, right int) bool {
+			return p.quotaHeadroomLocked(candidates[left], selection, now) > p.quotaHeadroomLocked(candidates[right], selection, now)
+		})
+	}
+	if selection.PreferDrive {
+		sort.SliceStable(candidates, func(left, right int) bool {
+			return p.driveRankLocked(p.accounts[candidates[left].index], now) < p.driveRankLocked(p.accounts[candidates[right].index], now)
+		})
+	}
+	preferred := selection.PreferredAccountIDs
+	if len(preferred) == 0 && selection.PreferredAccountID != "" {
+		preferred = []string{selection.PreferredAccountID}
+	}
+	if len(preferred) > 0 {
+		rankOf := func(account *Account) int {
+			for index, accountID := range preferred {
+				if account.ID == accountID {
+					if selection.PreferIdlePage && !accountHasIdlePageLocked(account) {
+						return len(preferred)
+					}
+					return index
+				}
+			}
+			return len(preferred)
+		}
+		sort.SliceStable(candidates, func(left, right int) bool {
+			return rankOf(p.accounts[candidates[left].index]) < rankOf(p.accounts[candidates[right].index])
+		})
+	}
 	for _, candidate := range candidates {
 		account := p.accounts[candidate.index]
 		if !selection.anyState && (!account.Config.Enabled || account.State != AccountReady) {
@@ -2557,7 +3950,8 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 			continue
 		}
 		waitable = true
-		if account.exclusive || account.exclusiveWaiters > 0 || account.authRefreshers > 0 || account.active >= p.perAccountConcurrency {
+		if account.exclusive || account.exclusiveWaiters > 0 || account.authRefreshers > 0 || account.active >= p.perAccountConcurrency ||
+			candidate.channel == ChannelAssistant && account.assistantBusy {
 			continue
 		}
 		if selection.ResourceID == "" && !selection.anyState {
@@ -2588,16 +3982,58 @@ func (p *AccountPool) tryAcquireLocked(selection AccountSelection, now time.Time
 			refreshRuntime = leaseLock != nil
 		}
 		account.active++
-		account.LastUsed = now
-		p.lastPicked[selectionAccessScope(selection)] = account.ID
-		p.lastPickedChannel[selectionAccessScope(selection)] = candidate.channel
+		proofPending := selection.Method == "generateContent"
+		if proofPending {
+			account.pendingProofs++
+		}
+		if candidate.channel == ChannelAssistant {
+			account.assistantBusy = true
+		}
+		usedAt := now
+		if !usedAt.After(p.lastPickTime) {
+			usedAt = p.lastPickTime.Add(time.Nanosecond)
+		}
+		p.lastPickTime = usedAt
+		account.LastUsed = usedAt
+		p.recordSelectionUseLocked(selection, account, candidate.channel, usedAt)
 		return &AccountLease{
 			pool: p, account: account, authGeneration: account.authGeneration,
 			modelAccessGeneration: account.modelAccessGeneration, refreshRuntime: refreshRuntime, checkedAt: now.UTC(),
-			channel: candidate.channel, ignoreQuotaCooldown: selection.IgnoreQuotaCooldown,
+			channel: candidate.channel, ignoreQuotaCooldown: selection.IgnoreQuotaCooldown, requestSize: selection.RequestSize,
+			proofPending: proofPending,
 		}, time.Time{}, true, nil
 	}
 	return nil, earliest, waitable, nil
+}
+
+// accountHasIdlePageLocked 非阻塞判断账户是否有空闲页面，无常驻 Worker 时按 active==0 判定；调用方须持有 pool.mu
+func accountHasIdlePageLocked(account *Account) bool {
+	if worker := pageWorker(account.ID); worker != nil {
+		return worker.HasIdlePage(account.active)
+	}
+	return account.active == 0
+}
+
+// HasPreferredIdlePage 判断 selection 的偏好账户中是否有任一账户位于 candidates 内且当前有空闲页面
+func (p *AccountPool) HasPreferredIdlePage(selection AccountSelection, candidates []string) bool {
+	preferred := selection.PreferredAccountIDs
+	if len(preferred) == 0 && selection.PreferredAccountID != "" {
+		preferred = []string{selection.PreferredAccountID}
+	}
+	if len(preferred) == 0 || len(candidates) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, accountID := range preferred {
+		if !slices.Contains(candidates, accountID) {
+			continue
+		}
+		if account := p.byID[accountID]; account != nil && accountHasIdlePageLocked(account) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *AccountPool) hasModelLocked(modelID string) bool {
@@ -2642,7 +4078,7 @@ func (p *AccountPool) hasModelCapabilityLocked(modelID string, capability string
 	return false
 }
 
-// BootstrapModels 返回账户实时目录中的 WAA 初始化模型
+// BootstrapModels 返回账户实时目录中的页面初始化候选对话模型，按官网默认模型开关、目录首个可用对话模型排序
 func (p *AccountPool) BootstrapModels(accountID string) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2657,33 +4093,56 @@ func (p *AccountPool) BootstrapModels(accountID string) ([]string, error) {
 	return models, nil
 }
 
-// BootstrapModel 返回账户使用的通用 WAA 初始化模型，账户还没有目录时为 preferredBootstrapModelID，由首次页面载入取得目录
-func (p *AccountPool) BootstrapModel(accountID string) (string, error) {
+// VerificationModel 从账户实时目录选用官网默认模型开关的模型，不合格时取目录首个可用对话模型用于验证状态核对
+func (p *AccountPool) VerificationModel(accountID string) (string, error) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	account := p.byID[strings.TrimSpace(accountID)]
-	uncatalogued := account != nil && len(account.Models) == 0
-	p.mu.Unlock()
-	if uncatalogued {
-		return preferredBootstrapModelID, nil
+	if account == nil {
+		return "", fmt.Errorf("账户不存在: %s", accountID)
 	}
-	models, err := p.BootstrapModels(accountID)
-	if err != nil {
-		return "", err
+	if account.defaultModel != "" {
+		for _, model := range account.Models {
+			if modelMatchesID(model, account.defaultModel) && verificationModelEligible(account, model) {
+				return model.ID, nil
+			}
+		}
 	}
-	return models[0], nil
+	for _, model := range account.Models {
+		if verificationModelEligible(account, model) {
+			return model.ID, nil
+		}
+	}
+	return "", fmt.Errorf("账户 %s 的实时目录没有可用于验证核对的对话模型", account.ID)
+}
+
+func verificationModelEligible(account *Account, model Model) bool {
+	if model.Hidden || !hasMethod(model, "generateContent") || !modelAllowedByTier(model, account.BenefitTier) ||
+		!model.Capabilities["chat_model"] || model.Capabilities["assistant_route"] {
+		return false
+	}
+	for _, excluded := range []string{"image_route", "video_route", "speech_route", "music_route", "transcription_output", "interactions_api"} {
+		if model.Capabilities[excluded] {
+			return false
+		}
+	}
+	return true
 }
 
 func accountBootstrapModels(account *Account) []string {
 	models := make([]string, 0, len(account.Models))
 	seen := make(map[string]struct{}, len(account.Models))
 	appendModel := func(modelID string) {
+		if modelID == "" {
+			return
+		}
 		if _, exists := seen[modelID]; exists || !waaBootstrapModelEligible(account, modelID) {
 			return
 		}
 		seen[modelID] = struct{}{}
 		models = append(models, modelID)
 	}
-	appendModel(preferredBootstrapModelID)
+	appendModel(account.defaultModel)
 	for _, model := range account.Models {
 		appendModel(model.ID)
 	}
@@ -2714,11 +4173,14 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 	accountID := strings.TrimSpace(selection.AccountID)
 	if selection.ResourceID != "" {
 		owner, exists := p.resources[selection.ResourceID]
-		if !exists {
+		if !exists || selection.keyAllowed != nil && !slices.Contains(selection.keyAllowed, owner) {
 			return nil, ErrResourceNotFound
 		}
 		if accountID != "" && accountID != owner {
-			return nil, fmt.Errorf("资源 %s 绑定账户 %s", selection.ResourceID, owner)
+			return nil, resourceOwnerError(selection.ResourceID, owner, accountID)
+		}
+		if account := p.byID[owner]; accountID == "" && selection.RequireDrive && account != nil && p.driveRankLocked(account, time.Now()) == driveRankUnavailable {
+			return nil, ErrNoDriveAccount
 		}
 		accountID = owner
 	}
@@ -2727,32 +4189,110 @@ func (p *AccountPool) selectionIndicesLocked(selection AccountSelection) ([]int,
 			if account.ID == accountID {
 				if allowed != nil {
 					if _, exists := allowed[accountID]; !exists {
-						return nil, ErrNoEligibleAccount
+						return nil, fmt.Errorf("%w：账户 %s 不在本次请求可用的账户中", ErrNoEligibleAccount, accountID)
 					}
 				}
 				return []int{index}, nil
 			}
 		}
-		return nil, ErrNoEligibleAccount
+		return nil, fmt.Errorf("%w：账户 %s 不存在", ErrNoEligibleAccount, accountID)
 	}
 	indices := make([]int, 0, len(p.accounts))
+	now := time.Now()
+	withoutDrive := 0
 	for index, account := range p.accounts {
 		if allowed != nil {
 			if _, exists := allowed[account.ID]; !exists {
 				continue
 			}
 		}
+		if (selection.RequireDrive || selection.RequireInteractionDrive && p.interactionModelRouteLocked(account, selection.ModelID)) && p.driveRankLocked(account, now) == driveRankUnavailable {
+			withoutDrive++
+			continue
+		}
 		indices = append(indices, index)
+	}
+	if len(indices) == 0 && withoutDrive > 0 {
+		return nil, ErrNoDriveAccount
+	}
+	if p.routingStrategy == "round-robin" {
+		scope := selectionAccessScope(selection)
+		channels := p.selectionChannelsLocked(selection)
+		sort.Slice(indices, func(left, right int) bool {
+			leftAccount, rightAccount := p.accounts[indices[left]], p.accounts[indices[right]]
+			if diff := compareLastUsed(p.accountLastUsedLocked(scope, leftAccount.ID, channels), p.accountLastUsedLocked(scope, rightAccount.ID, channels)); diff != 0 {
+				return diff < 0
+			}
+			return leftAccount.ID < rightAccount.ID
+		})
+		return indices, nil
 	}
 	sort.Slice(indices, func(left, right int) bool {
 		return p.accounts[indices[left]].ID < p.accounts[indices[right]].ID
 	})
-	if p.routingStrategy == "round-robin" {
-		last := p.lastPicked[selectionAccessScope(selection)]
-		start := sort.Search(len(indices), func(index int) bool { return p.accounts[indices[index]].ID > last })
-		indices = append(indices[start:], indices[:start]...)
-	}
+	sort.SliceStable(indices, func(left, right int) bool {
+		return p.accountRankLocked(p.accounts[indices[left]].ID) < p.accountRankLocked(p.accounts[indices[right]].ID)
+	})
 	return indices, nil
+}
+
+// recordSelectionUseLocked 更新账户在作用域与通道上的最近使用时刻及当前配额日请求数
+func (p *AccountPool) recordSelectionUseLocked(selection AccountSelection, account *Account, channel Channel, usedAt time.Time) {
+	scope := selectionAccessScope(selection)
+	byPair := p.lastUsed[scope]
+	if byPair == nil {
+		byPair = make(map[channelUseKey]time.Time)
+		p.lastUsed[scope] = byPair
+	}
+	byPair[channelUseKey{accountID: account.ID, channel: channel}] = usedAt
+	if selection.ModelID != "" || selection.Method != "" {
+		today := QuotaDayStart(usedAt)
+		if !account.quotaDayStart.Equal(today) {
+			account.quotaDayStart = today
+			account.quotaDayRequests = 0
+		}
+		account.quotaDayRequests++
+	}
+}
+
+// accountLastUsedLocked 返回账户在作用域可选通道中最早的最近使用时刻，读不到记录时返回零值
+func (p *AccountPool) accountLastUsedLocked(scope string, accountID string, channels []Channel) time.Time {
+	byPair := p.lastUsed[scope]
+	if len(byPair) == 0 {
+		return time.Time{}
+	}
+	if len(channels) == 0 {
+		return byPair[channelUseKey{accountID: accountID, channel: ChannelPlayground}]
+	}
+	earliest := byPair[channelUseKey{accountID: accountID, channel: channels[0]}]
+	for _, channel := range channels[1:] {
+		if at := byPair[channelUseKey{accountID: accountID, channel: channel}]; compareLastUsed(at, earliest) < 0 {
+			earliest = at
+		}
+	}
+	return earliest
+}
+
+// compareLastUsed 比较两个最近使用时刻，零值表示未用过并排在最前
+func compareLastUsed(left, right time.Time) int {
+	switch {
+	case left.IsZero() && right.IsZero():
+		return 0
+	case left.IsZero():
+		return -1
+	case right.IsZero():
+		return 1
+	default:
+		return left.Compare(right)
+	}
+}
+
+// accountRankLocked 返回账户在 ACCOUNT_ORDER 中的位置，未列出的账户排在最后
+func (p *AccountPool) accountRankLocked(accountID string) int {
+	if rank, listed := p.accountOrder[accountID]; listed {
+		return rank
+	}
+	return math.MaxInt
 }
 
 // SetRoutingStrategy 设置账户轮询或优先填满策略
@@ -2762,6 +4302,13 @@ func (p *AccountPool) SetRoutingStrategy(strategy string) {
 	p.mu.Unlock()
 }
 
+// RoutingStrategy 返回当前账户调度策略（round-robin 或 fill-first）
+func (p *AccountPool) RoutingStrategy() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.routingStrategy
+}
+
 // SetSessionCheck 设置认证失败后确认账户会话是否失效的检查
 func (p *AccountPool) SetSessionCheck(check func(context.Context, *Account) error) {
 	p.mu.Lock()
@@ -2769,7 +4316,7 @@ func (p *AccountPool) SetSessionCheck(check func(context.Context, *Account) erro
 	p.mu.Unlock()
 }
 
-// SetPerAccountConcurrency 设置单账户同时处理的请求数并唤醒等待中的请求
+// SetPerAccountConcurrency 设置单账户并发槽位上限（须 >= 1）并唤醒等待中的请求
 func (p *AccountPool) SetPerAccountConcurrency(limit int) {
 	p.mu.Lock()
 	p.perAccountConcurrency = limit
@@ -2792,6 +4339,26 @@ func (p *AccountPool) OrderCandidates(accountIDs []string, modelAccessScope stri
 	return ordered
 }
 
+// RoundRobinStandbyNext 判断 round-robin 下在本次取用首个热账户后，standbyID 是否会排在剩余热账户之前或并列最前
+func (p *AccountPool) RoundRobinStandbyNext(selection AccountSelection, warmAvailable []string, standbyID string) bool {
+	if standbyID == "" || len(warmAvailable) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.routingStrategy != "round-robin" {
+		return false
+	}
+	if len(warmAvailable) == 1 {
+		return true
+	}
+	scope := selectionAccessScope(selection)
+	channels := p.selectionChannelsLocked(selection)
+	standbyAt := p.accountLastUsedLocked(scope, standbyID, channels)
+	nextWarmAt := p.accountLastUsedLocked(scope, warmAvailable[1], channels)
+	return compareLastUsed(standbyAt, nextWarmAt) <= 0
+}
+
 func (p *AccountPool) setAccountState(accountID string, state AccountState, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2812,24 +4379,32 @@ func (p *AccountPool) setAccountState(accountID string, state AccountState, reas
 	return nil
 }
 
-// EnabledAccounts 返回已启用账户 ID 与其中 ready 或 busy 的账户数量
-func (p *AccountPool) EnabledAccounts() ([]string, int) {
+// EnabledAccounts 返回所有已启用账户的 ID
+func (p *AccountPool) EnabledAccounts() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
 	ids := make([]string, 0, len(p.accounts))
-	schedulable := 0
 	for _, account := range p.accounts {
-		if !account.Config.Enabled {
-			continue
-		}
-		ids = append(ids, account.ID)
-		_, cooling := accountCooldown(account, "", now)
-		if account.exclusive || account.exclusiveWaiters > 0 || account.authRefreshers > 0 || account.active > 0 || account.State == AccountReady && !cooling {
-			schedulable++
+		if account.Config.Enabled {
+			ids = append(ids, account.ID)
 		}
 	}
-	return ids, schedulable
+	return ids
+}
+
+// InteractionModel 判断模型目录中该模型是否经 CreateInteractionStream 发送（图片保持内联）
+func (p *AccountPool) InteractionModel(modelID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.modelCapabilityLocked(modelID, "interaction_model") || p.modelCapabilityLocked(modelID, "interaction_stream")
+}
+
+// SlotBusy 表示账户此刻没有空闲的普通槽位，取槽位的操作要等在途请求结束；账户不存在时为 false
+func (p *AccountPool) SlotBusy(accountID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	return account != nil && (account.exclusive || account.exclusiveWaiters > 0 || account.authRefreshers > 0 || account.active >= p.perAccountConcurrency)
 }
 
 // Activity 返回账户是否存在活动租约或独占操作及最近使用时间
@@ -2855,18 +4430,20 @@ func (p *AccountPool) notifyLocked() {
 	p.changed = make(chan struct{})
 }
 
-func loadAccount(directory string) (*Account, error) {
+// loadAccount 载入账户目录，catalogs 不为 nil 时保存本次载入已解析的目录缓存，内容与权益等级相同的账户共用一次解析
+func loadAccount(directory string, catalogs *catalogParses) (*Account, error) {
 	directory, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, fmt.Errorf("解析账户目录: %w", err)
 	}
 	id := filepath.Base(directory)
 	configPath := filepath.Join(directory, accountConfigName)
-	storagePath := filepath.Join(directory, storageStateName)
+	storagePath := filepath.Join(directory, StorageStateName)
 	accountConfig, err := readAccountConfig(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("账户 %s: %w", id, err)
 	}
+	storageStatInfo, _ := os.Stat(storagePath)
 	state, err := LoadStorageState(storagePath)
 	if err != nil {
 		return nil, fmt.Errorf("账户 %s: %w", id, err)
@@ -2876,21 +4453,32 @@ func loadAccount(directory string) (*Account, error) {
 	if err != nil {
 		return nil, fmt.Errorf("账户 %s: %w", id, err)
 	}
-	catalog, buildModels := readCatalogCache(filepath.Join(directory, catalogCacheName), runtimeState)
+	catalog, cache := readCatalogCache(filepath.Join(directory, catalogCacheName), runtimeState, catalogs)
+	addedAt := accountConfig.AddedAt
+	if addedAt.IsZero() {
+		addedAt = accountAddedAtFallback(directory, configPath)
+	}
 	return &Account{
-		ID:            id,
-		Directory:     directory,
-		ConfigPath:    configPath,
-		StoragePath:   storagePath,
-		RuntimePath:   runtimePath,
-		Config:        accountConfig,
-		StorageState:  state,
-		Models:        cloneModels(catalog.models),
-		BenefitTier:   runtimeState.BenefitTier,
-		State:         initialAccountState(accountConfig, state),
-		runtime:       runtimeState,
-		buildModels:   buildModels,
-		cachedCatalog: catalog,
+		ID:               id,
+		Directory:        directory,
+		ConfigPath:       configPath,
+		StoragePath:      storagePath,
+		RuntimePath:      runtimePath,
+		Config:           accountConfig,
+		StorageState:     state,
+		storageStatInfo:  storageStatInfo,
+		Models:           catalog.models,
+		BenefitTier:      runtimeState.BenefitTier,
+		State:            initialAccountState(accountConfig, state, runtimeState),
+		AddedAt:          addedAt,
+		stateMessage:     runtimeState.Restricted,
+		runtime:          runtimeState,
+		buildModels:      cache.BuildModels,
+		cachedCatalog:    catalog,
+		catalogSyncedAt:  cache.SyncedAt,
+		hiddenModels:     cache.HiddenModels,
+		hiddenDiscovered: cache.HiddenDiscovered,
+		defaultModel:     strings.TrimPrefix(strings.TrimSpace(cache.DefaultModel), "models/"),
 	}, nil
 }
 
@@ -2898,27 +4486,85 @@ func loadAccount(directory string) (*Account, error) {
 type accountCatalogCache struct {
 	ListModels  json.RawMessage `json:"list_models"`
 	BuildModels []Model         `json:"build_models,omitempty"`
+	// SyncedAt 是最近一次成功同步目录的时刻
+	SyncedAt time.Time `json:"synced_at"`
+	// HiddenModels 是目录中官网隐藏模型 ID 到依据模型 ID 的映射，HiddenDiscovered 表示同步时探测过官网隐藏模型
+	HiddenModels     map[string]string `json:"hidden_models,omitempty"`
+	HiddenDiscovered bool              `json:"hidden_discovered,omitempty"`
+	// DefaultModel 是页面默认模型开关 45863024 的短模型名
+	DefaultModel string `json:"default_model,omitempty"`
 }
 
-// readCatalogCache 读取 catalog.json 并解析其中的 ListModels 响应，内容与 runtime-state 的目录指纹不一致或无法读取时返回空目录
-func readCatalogCache(filePath string, runtimeState accountRuntimeState) (modelCatalog, []Model) {
+// catalogCacheKey 是目录缓存的权益等级与 ListModels 响应原文的摘要
+type catalogCacheKey struct {
+	tier BenefitTier
+	sum  [sha256.Size]byte
+}
+
+// catalogCacheParse 是一份目录缓存的解析结果与目录指纹，once 保证同一键在一次载入中只解析一次
+type catalogCacheParse struct {
+	once        sync.Once
+	catalog     modelCatalog
+	fingerprint string
+	ok          bool
+}
+
+// catalogParses 是一次载入中各账户共用的目录缓存解析结果
+type catalogParses struct {
+	mu      sync.Mutex
+	entries map[catalogCacheKey]*catalogCacheParse
+}
+
+func newCatalogParses() *catalogParses {
+	return &catalogParses{entries: make(map[catalogCacheKey]*catalogCacheParse)}
+}
+
+// parse 返回键对应的解析结果，同一键并发调用时只有一个调用解析 listModels
+func (c *catalogParses) parse(key catalogCacheKey, listModels json.RawMessage) *catalogCacheParse {
+	c.mu.Lock()
+	parsed := c.entries[key]
+	if parsed == nil {
+		parsed = &catalogCacheParse{}
+		c.entries[key] = parsed
+	}
+	c.mu.Unlock()
+	parsed.once.Do(func() {
+		raw, err := io.ReadAll(newSparseJSONReader(bytes.NewReader(listModels)))
+		if err != nil {
+			return
+		}
+		catalog, err := parseModelCatalogBytes(raw, false)
+		if err != nil {
+			return
+		}
+		fingerprint, err := accountCatalogFingerprint(key.tier, catalog.models)
+		if err != nil {
+			return
+		}
+		parsed.catalog, parsed.fingerprint, parsed.ok = catalog, fingerprint, true
+	})
+	return parsed
+}
+
+// readCatalogCache 读取 catalog.json 并并入隐藏模型，无法读取或与 runtime-state 目录指纹不一致时返回零值
+// catalogs 非 nil 时按权益等级与原文摘要去重，使同内容目录在单次载入中只解析一次
+func readCatalogCache(filePath string, runtimeState accountRuntimeState, catalogs *catalogParses) (modelCatalog, accountCatalogCache) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return modelCatalog{}, nil
+		return modelCatalog{}, accountCatalogCache{}
 	}
 	var cache accountCatalogCache
 	if err := json.Unmarshal(data, &cache); err != nil || len(cache.ListModels) == 0 {
-		return modelCatalog{}, nil
+		return modelCatalog{}, accountCatalogCache{}
 	}
-	catalog, err := parseModelCatalog(bytes.NewReader(cache.ListModels))
-	if err != nil {
-		return modelCatalog{}, nil
+	if catalogs == nil {
+		catalogs = newCatalogParses()
 	}
-	fingerprint, err := accountCatalogFingerprint(runtimeState.BenefitTier, catalog.models)
-	if err != nil || fingerprint != runtimeState.CatalogFingerprint {
-		return modelCatalog{}, nil
+	parsed := catalogs.parse(catalogCacheKey{tier: runtimeState.BenefitTier, sum: sha256.Sum256(cache.ListModels)}, cache.ListModels)
+	if !parsed.ok || parsed.fingerprint != runtimeState.CatalogFingerprint {
+		return modelCatalog{}, accountCatalogCache{}
 	}
-	return catalog, cache.BuildModels
+	return parsed.catalog.withHidden(cache.HiddenModels), cache
 }
 
 // takeCachedCatalogs 取出各账户载入时从 catalog.json 恢复的 ListModels 目录
@@ -2935,7 +4581,32 @@ func (p *AccountPool) takeCachedCatalogs() map[string]modelCatalog {
 	return catalogs
 }
 
-// SaveCatalogCache 把账户的 ListModels 响应与当前 Build 模型目录写入账户目录的 catalog.json
+// SetHiddenModels 记下账户目录中的官网隐藏模型与本次同步是否探测过官网隐藏模型，随下一次 SaveCatalogCache 写入
+func (p *AccountPool) SetHiddenModels(accountID string, hidden map[string]string, discovered bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	if account == nil {
+		return ErrAccountNotFound
+	}
+	account.hiddenModels, account.hiddenDiscovered = hidden, discovered
+	return nil
+}
+
+// SetDefaultModel 记下账户页面下发的默认对话模型开关 45863024 的值，随下一次 SaveCatalogCache 写入
+func (p *AccountPool) SetDefaultModel(accountID string, modelID string) {
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if modelID == "" {
+		return
+	}
+	p.mu.Lock()
+	if account := p.byID[strings.TrimSpace(accountID)]; account != nil {
+		account.defaultModel = modelID
+	}
+	p.mu.Unlock()
+}
+
+// SaveCatalogCache 把账户的 ListModels 响应、官网隐藏模型、当前 Build 模型目录与同步时刻写入账户目录的 catalog.json
 func (p *AccountPool) SaveCatalogCache(accountID string, source json.RawMessage) error {
 	p.mu.Lock()
 	account := p.byID[strings.TrimSpace(accountID)]
@@ -2943,20 +4614,38 @@ func (p *AccountPool) SaveCatalogCache(accountID string, source json.RawMessage)
 		p.mu.Unlock()
 		return ErrAccountNotFound
 	}
+	syncedAt := time.Now().UTC()
+	account.catalogSyncedAt = syncedAt
 	if account.Directory == "" {
 		p.mu.Unlock()
 		return nil
 	}
 	filePath := filepath.Join(account.Directory, catalogCacheName)
-	data, err := json.Marshal(accountCatalogCache{ListModels: source, BuildModels: account.buildModels})
+	buildModels := account.buildModels
+	hiddenModels := account.hiddenModels
+	hiddenDiscovered := account.hiddenDiscovered
+	defaultModel := account.defaultModel
 	p.mu.Unlock()
+	if len(source) == 0 {
+		existing, err := os.ReadFile(filePath)
+		if err != nil {
+			return nil
+		}
+		var disk accountCatalogCache
+		if json.Unmarshal(existing, &disk) != nil || len(disk.ListModels) == 0 {
+			return nil
+		}
+		source = disk.ListModels
+	}
+	data, err := json.Marshal(accountCatalogCache{
+		ListModels: source, BuildModels: buildModels, SyncedAt: syncedAt,
+		HiddenModels: hiddenModels, HiddenDiscovered: hiddenDiscovered,
+		DefaultModel: defaultModel,
+	})
 	if err != nil {
 		return fmt.Errorf("编码 %s: %w", catalogCacheName, err)
 	}
-	if existing, err := os.ReadFile(filePath); err == nil && bytes.Equal(existing, data) {
-		return nil
-	}
-	return atomicWriteFile(filePath, data, 0o600)
+	return atomicWriteExistingDirFile(filePath, data, 0o600)
 }
 
 // cachedBenefitTiers 返回已载入模型目录的账户的权益等级
@@ -2972,15 +4661,25 @@ func (p *AccountPool) cachedBenefitTiers() map[string]BenefitTier {
 	return tiers
 }
 
-func initialAccountState(accountConfig AccountConfig, state StorageState) AccountState {
+// hasValidSigningCookies 判断 storage state 在 now 时刻是否包含全部有效的 AI Studio 签名 Cookie
+func hasValidSigningCookies(state StorageState, now time.Time) bool {
+	for _, item := range signatureCookies {
+		if _, ok := state.CookieValue(item.name, aiStudioOrigin+"/", now); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func initialAccountState(accountConfig AccountConfig, state StorageState, runtimeState accountRuntimeState) AccountState {
 	if !accountConfig.Enabled {
 		return AccountDisabled
 	}
-	now := time.Now()
-	for _, item := range signatureCookies {
-		if _, ok := state.CookieValue(item.name, aiStudioOrigin+"/", now); !ok {
-			return AccountAuthRequired
-		}
+	if runtimeState.Restricted != "" {
+		return AccountRestricted
+	}
+	if !hasValidSigningCookies(state, time.Now()) {
+		return AccountAuthRequired
 	}
 	return AccountReady
 }
@@ -3004,7 +4703,16 @@ func readAccountConfig(filePath string) (AccountConfig, error) {
 	if err := value.Validate(); err != nil {
 		return AccountConfig{}, err
 	}
+	if strings.EqualFold(value.Timezone, "local") || !validIANATimezone(value.Timezone) {
+		slog.Warn("配置项取值无效，按默认值启动", "account", value.Label, "key", "timezone", "value", value.Timezone, "default", "UTC")
+		value.Timezone = "UTC"
+	}
 	return value, nil
+}
+
+func validIANATimezone(zone string) bool {
+	_, err := time.LoadLocation(zone)
+	return err == nil
 }
 
 // NormalizeTimezone 去掉时区名两端的空白与其中的 Unicode 格式字符，如零宽空格、BOM 与方向标记
@@ -3088,6 +4796,8 @@ func (p *AccountPool) updateRuntime(accountID string, mutate runtimeStateMutatio
 	return p.updateRuntimeContext(context.Background(), accountID, mutate)
 }
 
+// updateRuntimeContext 按 runtimeMu -> runtime.lock -> mu 顺序执行运行态读改写事务
+// 仅在 mutate 报告变化或合并了内存 verifiedAt 时落盘，并同步回池内缓存与资源索引
 func (p *AccountPool) updateRuntimeContext(
 	ctx context.Context,
 	accountID string,
@@ -3141,6 +4851,8 @@ func (p *AccountPool) updateRuntimeContext(
 		p.mu.Unlock()
 		return false, fmt.Errorf("账户不存在: %s", account.ID)
 	}
+	verified := account.applyVerified(&current)
+	applied := maps.Clone(account.verifiedAt)
 	refreshed, err := p.syncAccountRuntimeLocked(account, current)
 	if err != nil {
 		p.mu.Unlock()
@@ -3152,10 +4864,17 @@ func (p *AccountPool) updateRuntimeContext(
 	if err != nil {
 		return false, err
 	}
-	if changed {
+	if changed || verified {
 		if data, err = writeRuntime(account.RuntimePath, working); err != nil {
 			return false, err
 		}
+		p.mu.Lock()
+		for key, checkedAt := range applied {
+			if !account.verifiedAt[key].After(checkedAt) {
+				delete(account.verifiedAt, key)
+			}
+		}
+		p.mu.Unlock()
 	}
 
 	p.mu.Lock()
@@ -3212,6 +4931,13 @@ func (p *AccountPool) syncAccountRuntimeLocked(account *Account, runtimeState ac
 	}
 	catalogChanged := account.runtime.BenefitTier != runtimeState.BenefitTier ||
 		account.runtime.CatalogFingerprint != runtimeState.CatalogFingerprint
+	if account.runtime.Restricted != runtimeState.Restricted && account.Config.Enabled {
+		if runtimeState.Restricted != "" {
+			account.State, account.stateMessage = AccountRestricted, runtimeState.Restricted
+		} else if account.State == AccountRestricted {
+			account.State, account.stateMessage = AccountReady, ""
+		}
+	}
 	account.runtime = cloneRuntime(runtimeState)
 	account.BenefitTier = runtimeState.BenefitTier
 	for resourceID := range runtimeState.Resources {
@@ -3232,9 +4958,7 @@ func lockRuntimeState(ctx context.Context, account *Account) (*flock.Flock, erro
 		return nil, fmt.Errorf("创建账户状态锁目录: %w", err)
 	}
 	lock := flock.New(filepath.Join(leaseDirectory, filepath.Base(account.Directory)+".runtime.lock"))
-	lockCtx, cancel := context.WithTimeout(ctx, runtimeLockLimit)
-	defer cancel()
-	_, err := lock.TryLockContext(lockCtx, runtimeLockPoll)
+	_, err := lock.TryLockContext(ctx, runtimeLockPoll)
 	if err != nil {
 		return nil, fmt.Errorf("锁定账户运行状态: %w", err)
 	}
@@ -3315,7 +5039,6 @@ func (p *AccountPool) refreshAccountRuntime(ctx context.Context, account *Accoun
 // GroupedErrors 按原因文字归并错误：原因相同的只保留一条并记下因它失败的账户，按原因首次出现的顺序排列
 type GroupedErrors []groupedError
 
-// groupedError 是一种失败原因与因它失败的账户
 type groupedError struct {
 	accountIDs []string
 	err        error
@@ -3351,13 +5074,11 @@ func (groups GroupedErrors) Join(wrap func(accountIDs string, err error) error) 
 	return errors.Join(errs...)
 }
 
-// accountRuntimeRefreshResult 保存单账户运行态刷新结果
 type accountRuntimeRefreshResult struct {
 	account *Account
 	err     error
 }
 
-// refreshAccountRuntimes 并发刷新独立账户运行态
 func (p *AccountPool) refreshAccountRuntimes(ctx context.Context, accounts []*Account) []accountRuntimeRefreshResult {
 	results := make([]accountRuntimeRefreshResult, len(accounts))
 	var refreshes sync.WaitGroup
@@ -3373,26 +5094,42 @@ func (p *AccountPool) refreshAccountRuntimes(ctx context.Context, accounts []*Ac
 }
 
 func (p *AccountPool) refreshResource(ctx context.Context, resourceID string) error {
+	return p.refreshScopedResource(ctx, resourceID, false, nil)
+}
+
+func (p *AccountPool) refreshSelectionResource(ctx context.Context, selection AccountSelection) error {
+	if selection.keyAllowed == nil {
+		return p.refreshResource(ctx, selection.ResourceID)
+	}
+	return p.refreshScopedResource(ctx, selection.ResourceID, true, accountSet(selection.keyAllowed))
+}
+
+func (p *AccountPool) refreshScopedResource(ctx context.Context, resourceID string, bound bool, allowed map[string]struct{}) error {
 	resourceID = strings.TrimSpace(resourceID)
 	p.mu.Lock()
 	ownerID, exists := p.resources[resourceID]
 	owner := p.byID[ownerID]
 	p.mu.Unlock()
-	if exists && owner != nil {
-		if err := p.refreshAccountRuntime(ctx, owner); err != nil {
-			if errors.Is(err, ErrAccountNotFound) {
-				p.markStaleAccountUnavailable(owner)
-				return fmt.Errorf("%w: %s", ErrResourceNotFound, resourceID)
-			}
-			return err
+	if exists {
+		if bound && !accountAllowed(allowed, ownerID) {
+			return fmt.Errorf("%w: %s", ErrResourceNotFound, resourceID)
 		}
-		return nil
+		if owner != nil {
+			if err := p.refreshAccountRuntime(ctx, owner); err != nil {
+				if errors.Is(err, ErrAccountNotFound) {
+					p.markStaleAccountUnavailable(owner)
+					return fmt.Errorf("%w: %s", ErrResourceNotFound, resourceID)
+				}
+				return err
+			}
+			return nil
+		}
 	}
-	refreshErr := p.refreshAllRuntimes(ctx)
+	refreshErr := p.refreshRuntimes(ctx, bound, allowed)
 	p.mu.Lock()
-	_, found := p.resources[resourceID]
+	ownerID, found := p.resources[resourceID]
 	p.mu.Unlock()
-	if found {
+	if found && (!bound || accountAllowed(allowed, ownerID)) {
 		return nil
 	}
 	return refreshErr
@@ -3459,6 +5196,13 @@ func cloneRuntime(value accountRuntimeState) accountRuntimeState {
 		BenefitTier:        value.BenefitTier,
 		CatalogFingerprint: value.CatalogFingerprint,
 		Proxy:              value.Proxy,
+		Restricted:         value.Restricted,
+		Drive:              value.Drive,
+	}
+	if value.Assistant != nil {
+		applet := *value.Assistant
+		applet.Trajectories = slices.Clone(applet.Trajectories)
+		result.Assistant = &applet
 	}
 	for key, cooldown := range value.Cooldowns {
 		result.Cooldowns[key] = cooldown
@@ -3476,8 +5220,9 @@ func cloneRuntime(value accountRuntimeState) accountRuntimeState {
 	return result
 }
 
+// accountCatalogFingerprint 返回权益等级与 ListModels 目录的指纹，官网隐藏模型不计入
 func accountCatalogFingerprint(tier BenefitTier, models []Model) (string, error) {
-	catalog := cloneModels(models)
+	catalog := slices.DeleteFunc(cloneModels(models), func(model Model) bool { return model.Hidden })
 	sort.Slice(catalog, func(left int, right int) bool {
 		return catalog[left].ID < catalog[right].ID
 	})
@@ -3491,7 +5236,19 @@ func accountCatalogFingerprint(tier BenefitTier, models []Model) (string, error)
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
-// selectionCooldown 返回账户在作用域上对选择生效的冷却，IgnoreQuotaCooldown 的选择不受套餐限额与每日限额冷却限制
+// quotaHeadroomLocked 返回回退选号的额度余量（有效拒绝记录的最小字节数，无记录为 MaxInt64），调用方须持有 mu
+func (p *AccountPool) quotaHeadroomLocked(candidate channelCandidate, selection AccountSelection, now time.Time) int64 {
+	account := p.accounts[candidate.index]
+	cooldown, exists := account.runtime.Cooldowns[ChannelCooldownScope(candidate.channel, selectionAccessScope(selection))]
+	if !exists || !cooldown.Active(now) || !now.Before(cooldown.RejectedUntil) {
+		return math.MaxInt64
+	}
+	return cooldown.RejectedSize
+}
+
+// selectionCooldown 返回账户在全局或 scope 上对 selection 生效的冷却
+// IgnoreQuotaCooldown 为真时忽略权限拒绝、套餐限额与每日限额冷却，仅保留非权限拒绝 Fallback 与大小匹配的有效拒绝记录
+// 拒绝记录取 RejectedUntil 与冷却恢复的较早者；与 Fallback 并存时取较晚结束者
 func selectionCooldown(account *Account, scope string, selection AccountSelection, now time.Time) (CooldownState, bool) {
 	var selected CooldownState
 	for _, key := range []string{globalCooldownKey, scope} {
@@ -3499,8 +5256,24 @@ func selectionCooldown(account *Account, scope string, selection AccountSelectio
 			continue
 		}
 		cooldown, exists := account.runtime.Cooldowns[key]
-		if !exists || !cooldown.Active(now) || selection.IgnoreQuotaCooldown && RequestQuotaCooldown(cooldown.Reason) {
+		if !exists || !cooldown.Active(now) || selection.IgnoreQuotaCooldown && strings.HasPrefix(cooldown.Reason, AccountRejectionKind) {
 			continue
+		}
+		if selection.IgnoreQuotaCooldown && RequestQuotaCooldown(cooldown.Reason) {
+			blocking := CooldownState{}
+			if cooldown.rejects(selection.RequestSize, now) {
+				blocking = cooldown
+				if cooldown.RejectedUntil.Before(cooldown.Until) {
+					blocking.Until = cooldown.RejectedUntil
+				}
+			}
+			if fallback := cooldown.Fallback; fallback != nil && fallback.Active(now) && !strings.HasPrefix(fallback.Reason, AccountRejectionKind) && fallback.Until.After(blocking.Until) {
+				blocking = *fallback
+			}
+			if blocking.Until.IsZero() {
+				continue
+			}
+			cooldown = blocking
 		}
 		if selected.Until.IsZero() || cooldown.Until.After(selected.Until) {
 			selected = cooldown
@@ -3569,18 +5342,14 @@ func acquireAccountPublishLease(account *Account, validate bool) (*AccountPublis
 			return nil, err
 		}
 	}
-	account.storageMu.Lock()
-	account.persistenceLocked = true
-	account.storageMu.Unlock()
+	account.persistenceLocked.Store(true)
 	return &AccountPublishLease{account: account, requestLock: requestLock, runtimeLock: runtimeLock}, nil
 }
 
 // Release 结束新账户运行时发布窗口
 func (lease *AccountPublishLease) Release() error {
 	lease.once.Do(func() {
-		lease.account.storageMu.Lock()
-		lease.account.persistenceLocked = false
-		lease.account.storageMu.Unlock()
+		lease.account.persistenceLocked.Store(false)
 		if lease.runtimeLock != nil {
 			lease.err = lease.runtimeLock.Unlock()
 		}
@@ -3592,7 +5361,7 @@ func (lease *AccountPublishLease) Release() error {
 	return lease.err
 }
 
-// AcquireAccountRuntimeLease 锁定当前用户下的账户 WAA runtime
+// AcquireAccountRuntimeLease 为账户获取跨进程非阻塞 WAA runtime 文件锁，已被占用时返回 ErrAccountLeased
 func AcquireAccountRuntimeLease(accountID string) (*AccountRuntimeLease, error) {
 	accountID, err := normalizeAccountEmail(accountID)
 	if err != nil {
@@ -3764,11 +5533,7 @@ func cloneCooldowns(cooldowns map[string]CooldownState) map[string]CooldownState
 	if len(cooldowns) == 0 {
 		return nil
 	}
-	result := make(map[string]CooldownState, len(cooldowns))
-	for key, cooldown := range cooldowns {
-		result[key] = cooldown
-	}
-	return result
+	return maps.Clone(cooldowns)
 }
 
 func fileExists(filePath string) bool {

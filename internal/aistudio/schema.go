@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,28 +41,42 @@ func encodeJSONSchema(raw json.RawMessage) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return playgroundSchema(schema), nil
+	return playgroundSchema(schema, true, false), nil
 }
 
-// playgroundSchema 把 Gemini Schema 对象编码为 Playground Schema 数组，属性按名称排序
-func playgroundSchema(schema map[string]any) []any {
+// playgroundSchema 把 Gemini Schema 对象编码为 Playground Schema 数组
+// 属性先按 propertyOrdering 排列，其余按名称升序排在后面
+// emit 控制当前层是否写 propertyOrdering；联合分支内是否写由 branchEmit 决定（官网函数声明的联合分支不写）
+func playgroundSchema(schema map[string]any, emit, branchEmit bool) []any {
 	var wire []any
+	ordering, _ := schema["propertyOrdering"].([]string)
 	for name, value := range schema {
 		switch name {
 		case "type":
 			value = int64(slices.Index(schemaTypeNames, value.(string)))
 		case "items", "not":
-			value = playgroundSchema(value.(map[string]any))
+			value = playgroundSchema(value.(map[string]any), emit, branchEmit)
 		case "properties":
 			properties := value.(map[string]any)
 			names := make([]string, 0, len(properties))
 			for name := range properties {
 				names = append(names, name)
 			}
-			sort.Strings(names)
+			slices.SortFunc(names, func(left, right string) int {
+				leftIndex, rightIndex := slices.Index(ordering, left), slices.Index(ordering, right)
+				switch {
+				case leftIndex >= 0 && rightIndex >= 0:
+					return cmp.Compare(leftIndex, rightIndex)
+				case leftIndex >= 0:
+					return -1
+				case rightIndex >= 0:
+					return 1
+				}
+				return strings.Compare(left, right)
+			})
 			entries := make([]any, 0, len(names))
 			for _, name := range names {
-				entries = append(entries, []any{name, playgroundSchema(properties[name].(map[string]any))})
+				entries = append(entries, []any{name, playgroundSchema(properties[name].(map[string]any), emit, branchEmit)})
 			}
 			value = entries
 		case "example":
@@ -69,21 +84,70 @@ func playgroundSchema(schema map[string]any) []any {
 		case "oneOf", "anyOf", "allOf":
 			variants := make([]any, 0, len(value.([]any)))
 			for _, variant := range value.([]any) {
-				variants = append(variants, playgroundSchema(variant.(map[string]any)))
+				variants = append(variants, playgroundSchema(variant.(map[string]any), branchEmit, branchEmit))
 			}
 			value = variants
+		case "propertyOrdering":
+			if !emit {
+				continue
+			}
 		}
 		wire = setWireField(wire, playgroundSchemaFields[name], value)
 	}
 	return wire
 }
 
+// allowedSchemaKeywords 是 Gemini API Schema 允许出现的 JSON Schema 字段名
+var allowedSchemaKeywords = map[string]bool{
+	"type": true, "format": true, "description": true, "nullable": true,
+	"enum": true, "items": true, "properties": true, "required": true,
+	"minItems": true, "maxItems": true, "minProperties": true, "maxProperties": true,
+	"minimum": true, "maximum": true, "minLength": true, "maxLength": true,
+	"pattern": true, "example": true, "oneOf": true, "anyOf": true,
+	"allOf": true, "not": true, "propertyOrdering": true,
+	"$schema": true, "additionalProperties": true, "default": true, "exclusiveMinimum": true,
+	"exclusiveMaximum": true, "uniqueItems": true, "multipleOf": true, "examples": true,
+	"deprecated": true, "readOnly": true, "writeOnly": true,
+	"propertyNames": true, "prefixItems": true,
+}
+
+// schemaNullStrippable 列出取值为 null 时在清洗阶段删除的可选 Schema 字段
+var schemaNullStrippable = map[string]bool{
+	"type": true, "format": true, "description": true, "nullable": true,
+	"enum": true, "items": true, "properties": true, "required": true,
+	"minItems": true, "maxItems": true, "minProperties": true, "maxProperties": true,
+	"minimum": true, "maximum": true, "exclusiveMinimum": true, "exclusiveMaximum": true,
+	"uniqueItems": true, "multipleOf": true, "minLength": true, "maxLength": true,
+	"pattern": true, "oneOf": true, "anyOf": true, "allOf": true,
+	"not": true, "propertyOrdering": true,
+}
+
+var (
+	schemaIntegerFields = [...]string{"minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength"}
+	schemaBeyondTokens  = [...][]byte{
+		[]byte(`"prefixItems"`), []byte(`"propertyNames"`), []byte(`"exclusiveMinimum"`),
+		[]byte(`"exclusiveMaximum"`), []byte(`"multipleOf"`), []byte(`"additionalProperties"`), []byte(`"uniqueItems"`),
+	}
+	schemaPropertiesToken  = []byte(`"properties"`)
+	schemaDefsToken        = []byte(`"$defs"`)
+	schemaDefinitionsToken = []byte(`"definitions"`)
+	schemaEnumToken        = []byte(`"enum"`)
+)
+
 // geminiSchema 把 JSON Schema 规范化为 Gemini API Schema 对象
 func geminiSchema(raw json.RawMessage) (map[string]any, error) {
-	var err error
-	raw, err = cleanSchemaInput(raw, false)
+	cleaned, err := cleanSchemaInput(raw, false)
 	if err != nil {
 		return nil, err
+	}
+	return geminiSchemaCleaned(cleaned)
+}
+
+// geminiSchemaCleaned 规范化已经顶层 cleanSchemaInput 清洗过的 Schema 节点
+func geminiSchemaCleaned(raw json.RawMessage) (map[string]any, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		raw = json.RawMessage(`{"type":"object"}`)
 	}
 	if bytes.Equal(raw, []byte("true")) {
 		return openSchema(), nil
@@ -92,7 +156,9 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		return nil, fmt.Errorf("schema false %w", errSchemaForbidsAll)
 	}
 	var schema map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &schema)
+	if json.Unmarshal(raw, &schema) != nil || schema == nil {
+		return nil, fmt.Errorf("schema 必须是 JSON object 或 boolean")
+	}
 	if err := normalizeConstAndMetadata(schema); err != nil {
 		return nil, err
 	}
@@ -115,18 +181,8 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		schema["items"], schema["maxItems"] = json.RawMessage("true"), json.RawMessage("0")
 	}
 	normalizeImplicitType(schema)
-	allowed := map[string]bool{
-		"type": true, "format": true, "description": true, "nullable": true,
-		"enum": true, "items": true, "properties": true, "required": true,
-		"minItems": true, "maxItems": true, "minProperties": true, "maxProperties": true,
-		"minimum": true, "maximum": true, "minLength": true, "maxLength": true,
-		"pattern": true, "example": true, "oneOf": true, "anyOf": true,
-		"allOf": true, "not": true, "propertyOrdering": true,
-		"$schema": true, "additionalProperties": true, "default": true, "exclusiveMinimum": true,
-		"propertyNames": true, "prefixItems": true,
-	}
 	for name := range schema {
-		if !allowed[name] {
+		if !allowedSchemaKeywords[name] {
 			return nil, &UnverifiedProtocolError{Feature: "JSON schema 字段 " + name}
 		}
 	}
@@ -171,13 +227,13 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		}
 	}
 	if value, ok := schema["items"]; ok {
-		items, err := geminiSchema(value)
+		items, err := geminiSchemaCleaned(value)
 		if err != nil {
 			return nil, fmt.Errorf("schema.items: %w", err)
 		}
 		encoded["items"] = items
 	}
-	for _, name := range []string{"minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength"} {
+	for _, name := range schemaIntegerFields {
 		if value, ok := schema[name]; ok {
 			integer, err := schemaInteger(value, name)
 			if err != nil {
@@ -202,7 +258,7 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 			if bytes.Equal(bytes.TrimSpace(properties[name]), []byte("false")) && !slices.Contains(required, name) {
 				continue
 			}
-			property, err := geminiSchema(properties[name])
+			property, err := geminiSchemaCleaned(properties[name])
 			if err != nil {
 				return nil, fmt.Errorf("schema.properties.%s: %w", name, err)
 			}
@@ -252,7 +308,7 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		}
 	}
 	if value, ok := schema["not"]; ok {
-		notSchema, err := geminiSchema(value)
+		notSchema, err := geminiSchemaCleaned(value)
 		if err != nil {
 			return nil, fmt.Errorf("schema.not: %w", err)
 		}
@@ -263,7 +319,19 @@ func geminiSchema(raw json.RawMessage) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		encoded["propertyOrdering"] = ordering
+		// propertyOrdering 只列编码后的属性，没有列出的属性按名称排在后面
+		properties, _ := encoded["properties"].(map[string]any)
+		ordering = slices.DeleteFunc(ordering, func(name string) bool { return properties[name] == nil })
+		var rest []string
+		for name := range properties {
+			if !slices.Contains(ordering, name) {
+				rest = append(rest, name)
+			}
+		}
+		sort.Strings(rest)
+		if ordering = append(ordering, rest...); len(ordering) > 0 {
+			encoded["propertyOrdering"] = ordering
+		}
 	}
 	if encoded["type"] == schemaTypeNames[0] && encoded["anyOf"] == nil && encoded["oneOf"] == nil && encoded["allOf"] == nil {
 		for name, value := range openSchema() {
@@ -419,16 +487,18 @@ func cleanSchemaInput(raw json.RawMessage, preserveCombinations bool) (json.RawM
 	if json.Unmarshal(raw, &schema) != nil || schema == nil {
 		return nil, fmt.Errorf("schema 必须是 JSON object 或 boolean")
 	}
-	for _, name := range []string{"type", "format", "description", "nullable", "enum", "items", "properties", "required", "minItems", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "minLength", "maxLength", "pattern", "oneOf", "anyOf", "allOf", "not", "propertyOrdering"} {
-		if bytes.Equal(bytes.TrimSpace(schema[name]), []byte("null")) {
+	for name, value := range schema {
+		if schemaNullStrippable[name] && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			delete(schema, name)
 		}
 	}
-	var typeName string
-	if json.Unmarshal(schema["type"], &typeName) == nil && strings.EqualFold(typeName, "TYPE_UNSPECIFIED") {
-		delete(schema, "type")
+	if rawType, ok := schema["type"]; ok {
+		var typeName string
+		if json.Unmarshal(rawType, &typeName) == nil && strings.EqualFold(typeName, "TYPE_UNSPECIFIED") {
+			delete(schema, "type")
+		}
 	}
-	for _, name := range []string{"minItems", "maxItems", "minProperties", "maxProperties", "minLength", "maxLength"} {
+	for _, name := range schemaIntegerFields {
 		if value, ok := schema[name]; ok {
 			schema[name] = canonicalSchemaInteger(value)
 		}
@@ -656,7 +726,12 @@ func schemaInteger(raw json.RawMessage, name string) (int64, error) {
 }
 
 func schemaNumber(raw json.RawMessage, name string) (float64, error) {
-	value, err := strconv.ParseFloat(string(raw), 64)
+	text := string(raw)
+	var quoted string
+	if json.Unmarshal(raw, &quoted) == nil {
+		text = strings.TrimSpace(quoted)
+	}
+	value, err := strconv.ParseFloat(text, 64)
 	if err != nil {
 		return 0, fmt.Errorf("schema.%s 必须是数字", name)
 	}
@@ -668,7 +743,7 @@ func encodeSchemaVariants(raw json.RawMessage, name string) ([]any, error) {
 	_ = json.Unmarshal(raw, &variants)
 	encoded := make([]any, 0, len(variants))
 	for index, variant := range variants {
-		schema, err := geminiSchema(variant)
+		schema, err := geminiSchemaCleaned(variant)
 		if err != nil {
 			return nil, fmt.Errorf("schema.%s[%d]: %w", name, index, err)
 		}
@@ -715,6 +790,55 @@ func normalizeFunctionParameters(raw json.RawMessage) (json.RawMessage, error) {
 		return cleaned, nil
 	}
 	return json.Marshal(schema)
+}
+
+// schemaWithPropertyOrdering 为 Schema 及子 Schema 中含 properties 且无 propertyOrdering 的对象补全该字段
+// 属性顺序按官网页面 JSON.parse 后的键顺序排列
+func schemaWithPropertyOrdering(raw json.RawMessage) json.RawMessage {
+	if !bytes.Contains(raw, schemaPropertiesToken) {
+		return raw
+	}
+	var schema map[string]json.RawMessage
+	if json.Unmarshal(raw, &schema) != nil || schema == nil {
+		return raw
+	}
+	if value, ok := schema["properties"]; ok {
+		var properties map[string]json.RawMessage
+		if json.Unmarshal(value, &properties) == nil && len(properties) > 0 {
+			for name, property := range properties {
+				properties[name] = schemaWithPropertyOrdering(property)
+			}
+			schema["properties"], _ = json.Marshal(properties)
+			if _, ok := schema["propertyOrdering"]; !ok {
+				schema["propertyOrdering"], _ = json.Marshal(objectKeys(value))
+			}
+		}
+	}
+	for _, name := range []string{"items", "not", "additionalProperties"} {
+		if value, ok := schema[name]; ok {
+			schema[name] = schemaWithPropertyOrdering(value)
+		}
+	}
+	for _, name := range []string{"anyOf", "oneOf", "allOf", "prefixItems"} {
+		var variants []json.RawMessage
+		if json.Unmarshal(schema[name], &variants) == nil && len(variants) > 0 {
+			for index, variant := range variants {
+				variants[index] = schemaWithPropertyOrdering(variant)
+			}
+			schema[name], _ = json.Marshal(variants)
+		}
+	}
+	for _, name := range []string{"$defs", "definitions"} {
+		var definitions map[string]json.RawMessage
+		if json.Unmarshal(schema[name], &definitions) == nil && len(definitions) > 0 {
+			for key, definition := range definitions {
+				definitions[key] = schemaWithPropertyOrdering(definition)
+			}
+			schema[name], _ = json.Marshal(definitions)
+		}
+	}
+	encoded, _ := json.Marshal(schema)
+	return encoded
 }
 
 // decodeSchemaValue 解码 Schema 并保留数值原文
@@ -775,65 +899,123 @@ func defineRequiredProperties(value any) bool {
 // maxSchemaRefExpansions 为一个 Schema 中展开本地 $ref 的总次数上限
 const maxSchemaRefExpansions = 500
 
-// inlineSchemaRefs 把指向根 $defs 或 definitions 的本地 $ref 替换为被引用的定义，循环引用与超过 maxSchemaRefExpansions 之后的引用保留原节点
+// inlineSchemaRefs 把指向根 $defs 或 definitions 的本地 $ref 替换为目标定义
+// 循环引用与超过 maxSchemaRefExpansions 之后的引用保留原节点
 func inlineSchemaRefs(raw json.RawMessage) json.RawMessage {
+	if !bytes.Contains(raw, schemaDefsToken) && !bytes.Contains(raw, schemaDefinitionsToken) {
+		return raw
+	}
 	root, ok := decodeSchemaValue(raw).(map[string]any)
 	if !ok {
 		return raw
 	}
 	definitions := map[string]any{}
+	hasDefs := false
 	for _, key := range []string{"$defs", "definitions"} {
 		if entries, ok := root[key].(map[string]any); ok {
+			hasDefs = true
 			for name, definition := range entries {
 				definitions["#/"+key+"/"+name] = definition
 			}
 		}
 	}
-	if len(definitions) == 0 {
+	if !hasDefs {
 		return raw
 	}
+	delete(root, "$defs")
+	delete(root, "definitions")
+	if len(definitions) == 0 {
+		encoded, _ := json.Marshal(root)
+		return encoded
+	}
 	budget := maxSchemaRefExpansions
-	resolved := resolveSchemaRefs(root, definitions, nil, &budget).(map[string]any)
-	delete(resolved, "$defs")
-	delete(resolved, "definitions")
-	encoded, _ := json.Marshal(resolved)
+	encoded, _ := json.Marshal(resolveSchemaRefs(root, definitions, nil, &budget))
 	return encoded
 }
 
-// resolveSchemaRefs 递归替换本地 $ref，节点自身的其他字段优先于被引用定义的同名字段，budget 为剩余的展开次数
-func resolveSchemaRefs(value any, definitions map[string]any, active []string, budget *int) any {
-	switch node := value.(type) {
-	case map[string]any:
-		if ref, ok := node["$ref"].(string); ok {
-			if definition, ok := definitions[ref]; ok && !slices.Contains(active, ref) && *budget > 0 {
-				*budget--
-				merged := map[string]any{}
-				if target, ok := resolveSchemaRefs(definition, definitions, append(slices.Clip(active), ref), budget).(map[string]any); ok {
-					for key, item := range target {
-						merged[key] = item
-					}
+// lookupSchemaRef 在本地定义表中查找 $ref，支持 JSON Pointer 的 ~1 与 ~0 转义
+func lookupSchemaRef(ref string, definitions map[string]any) (any, bool) {
+	if definition, ok := definitions[ref]; ok {
+		return definition, true
+	}
+	if strings.Contains(ref, "~") {
+		for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
+			if name, ok := strings.CutPrefix(ref, prefix); ok {
+				unescaped := strings.NewReplacer("~1", "/", "~0", "~").Replace(name)
+				if definition, ok := definitions[prefix+unescaped]; ok {
+					return definition, true
 				}
-				for key, item := range node {
-					if key != "$ref" {
-						merged[key] = resolveSchemaRefs(item, definitions, active, budget)
-					}
-				}
-				return merged
 			}
 		}
-		result := make(map[string]any, len(node))
-		for key, item := range node {
-			result[key] = resolveSchemaRefs(item, definitions, active, budget)
-		}
-		return result
-	case []any:
-		result := make([]any, len(node))
-		for index, item := range node {
-			result[index] = resolveSchemaRefs(item, definitions, active, budget)
-		}
-		return result
 	}
-	return value
+	return nil, false
+}
+
+// schemaMapKeywords、schemaNodeKeywords 与 schemaArrayKeywords 列出值为子 Schema 的关键字
+// 分别对应映射、单节点与数组形态，遍历 Schema 时仅在这些位置递归
+var (
+	schemaMapKeywords   = []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+	schemaNodeKeywords  = []string{"items", "not", "additionalProperties", "contains", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
+	schemaArrayKeywords = []string{"anyOf", "oneOf", "allOf", "prefixItems"}
+)
+
+// resolveSchemaRefs 递归替换本地 $ref，节点自身的其他字段优先于被引用定义的同名字段，budget 为剩余的展开次数
+func resolveSchemaRefs(value any, definitions map[string]any, active []string, budget *int) any {
+	node, ok := value.(map[string]any)
+	if !ok {
+		return value
+	}
+	if ref, ok := node["$ref"].(string); ok {
+		if definition, ok := lookupSchemaRef(ref, definitions); ok && !slices.Contains(active, ref) && *budget > 0 {
+			*budget--
+			merged := map[string]any{}
+			if target, ok := resolveSchemaRefs(definition, definitions, append(slices.Clip(active), ref), budget).(map[string]any); ok {
+				for key, item := range target {
+					merged[key] = item
+				}
+			}
+			for key, item := range resolveSchemaChildren(node, "$ref", definitions, active, budget) {
+				merged[key] = item
+			}
+			return merged
+		}
+	}
+	return resolveSchemaChildren(node, "", definitions, active, budget)
+}
+
+// resolveSchemaChildren 复制 Schema 节点并只在子 Schema 位置递归展开 $ref，skip 非空时跳过该键
+func resolveSchemaChildren(node map[string]any, skip string, definitions map[string]any, active []string, budget *int) map[string]any {
+	result := make(map[string]any, len(node))
+	for key, item := range node {
+		if key == skip {
+			continue
+		}
+		switch {
+		case slices.Contains(schemaMapKeywords, key):
+			if entries, ok := item.(map[string]any); ok {
+				copied := make(map[string]any, len(entries))
+				for name, child := range entries {
+					copied[name] = resolveSchemaRefs(child, definitions, active, budget)
+				}
+				result[key] = copied
+				continue
+			}
+		case slices.Contains(schemaNodeKeywords, key):
+			result[key] = resolveSchemaRefs(item, definitions, active, budget)
+			continue
+		case slices.Contains(schemaArrayKeywords, key):
+			if entries, ok := item.([]any); ok {
+				copied := make([]any, len(entries))
+				for index, child := range entries {
+					copied[index] = resolveSchemaRefs(child, definitions, active, budget)
+				}
+				result[key] = copied
+				continue
+			}
+		}
+		result[key] = item
+	}
+	return result
 }
 
 // responseSchemaNote 为附加在结构化输出根说明或系统指令中的完整 Schema 前缀
@@ -841,9 +1023,10 @@ const responseSchemaNote = "The response must follow this JSON Schema: "
 
 // encodeResponseSchema 编码结构化输出 Schema；无法直接表达的 Schema 按层级与类型编码并在根说明附完整 Schema
 func encodeResponseSchema(raw json.RawMessage) (map[string]any, error) {
-	encoded, err := geminiSchema(raw)
+	inlined := inlineSchemaRefs(raw)
+	encoded, err := geminiSchema(inlined)
 	if err == nil {
-		if schemaHasEmptyEnum(raw) {
+		if schemaHasEmptyEnum(inlined) {
 			description, _ := encoded["description"].(string)
 			encoded["description"] = describedSchema(description, raw)
 		}
@@ -853,7 +1036,7 @@ func encodeResponseSchema(raw json.RawMessage) (map[string]any, error) {
 		return nil, err
 	}
 	var schema any
-	if json.Unmarshal(raw, &schema) != nil {
+	if json.Unmarshal(inlined, &schema) != nil {
 		return nil, err
 	}
 	if _, ok := schema.(map[string]any); !ok {
@@ -871,23 +1054,39 @@ func encodeResponseSchema(raw json.RawMessage) (map[string]any, error) {
 
 // schemaHasEmptyEnum 判断 Schema 的 enum 含上游拒绝的空串，编码时去掉空串并在说明附完整 Schema
 func schemaHasEmptyEnum(raw json.RawMessage) bool {
+	if !bytes.Contains(raw, schemaEnumToken) {
+		return false
+	}
 	return slices.ContainsFunc(schemaEnums(decodeSchemaValue(raw)), func(values []any) bool { return slices.Contains(values, any("")) })
 }
 
 // schemaEnums 返回 Schema 各层节点的 enum 取值
 func schemaEnums(value any) [][]any {
+	node, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
 	var enums [][]any
-	switch node := value.(type) {
-	case map[string]any:
-		if values, ok := node["enum"].([]any); ok {
-			enums = append(enums, values)
+	if values, ok := node["enum"].([]any); ok {
+		enums = append(enums, values)
+	}
+	for _, key := range schemaMapKeywords {
+		if entries, ok := node[key].(map[string]any); ok {
+			for _, child := range entries {
+				enums = append(enums, schemaEnums(child)...)
+			}
 		}
-		for _, item := range node {
-			enums = append(enums, schemaEnums(item)...)
+	}
+	for _, key := range schemaNodeKeywords {
+		if child, ok := node[key]; ok {
+			enums = append(enums, schemaEnums(child)...)
 		}
-	case []any:
-		for _, item := range node {
-			enums = append(enums, schemaEnums(item)...)
+	}
+	for _, key := range schemaArrayKeywords {
+		if entries, ok := node[key].([]any); ok {
+			for _, child := range entries {
+				enums = append(enums, schemaEnums(child)...)
+			}
 		}
 	}
 	return enums
@@ -903,9 +1102,10 @@ func describedSchema(description string, raw json.RawMessage) string {
 	return strings.TrimSpace(description + "\n" + responseSchemaNote + compact.String())
 }
 
-// responseSchemaBeyondPlayground 判断结构化输出 Schema 含 Playground Schema 无法表达的开放值或约束，wire 为该 Schema 的 Playground 编码
+// responseSchemaBeyondPlayground 判断结构化输出 Schema 是否含 Playground 无法表达的开放值或约束
+// wire 为该 Schema 的 Playground 数组编码
 func responseSchemaBeyondPlayground(config GenerationConfig, wire []any) bool {
-	return schemaWireNeedsBuild(wire) || len(config.ResponseJSONSchema) > 0 && jsonSchemaBeyondPlayground(config.responseSchema())
+	return schemaWireNeedsBuild(wire) || jsonSchemaBeyondPlayground(inlineSchemaRefs(config.responseSchema()))
 }
 
 // RequestNeedsBuild 判断请求是否含 Playground 无法完整表达的设置
@@ -916,8 +1116,11 @@ func RequestNeedsBuild(request GenerateRequest) bool {
 		}
 	}
 	if schema := request.Config.responseSchema(); len(schema) > 0 {
-		wire, err := encodeJSONSchema(schema)
-		if err != nil || responseSchemaBeyondPlayground(request.Config, wire) {
+		inlined := inlineSchemaRefs(schema)
+		wire, err := encodeJSONSchema(inlined)
+		// Build 仅对 ResponseJSONSchema 原样发送 responseFormat.text.schema；
+		// ResponseSchema 经 Build 会丢弃 JSON Schema 约束，留在 Playground 退回 JSON 模式并在系统指令保留完整约束
+		if err != nil || schemaWireNeedsBuild(wire) || len(request.Config.ResponseJSONSchema) > 0 && jsonSchemaBeyondPlayground(inlined) {
 			return true
 		}
 	}
@@ -935,29 +1138,54 @@ func RequestBuildOnly(request GenerateRequest) bool {
 
 // jsonSchemaBeyondPlayground 查找 Playground Schema 没有对应字段的 JSON Schema 约束
 func jsonSchemaBeyondPlayground(raw json.RawMessage) bool {
+	found := false
+	for _, token := range schemaBeyondTokens {
+		if bytes.Contains(raw, token) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
 	var node any
 	_ = json.Unmarshal(raw, &node)
 	var walk func(any) bool
 	walk = func(value any) bool {
-		switch typed := value.(type) {
-		case map[string]any:
-			for key, item := range typed {
-				switch key {
-				case "prefixItems", "propertyNames", "exclusiveMinimum", "exclusiveMaximum", "uniqueItems":
-					return true
-				case "additionalProperties":
-					if item != false {
+		typed, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, key := range []string{"prefixItems", "propertyNames", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"} {
+			if item, exists := typed[key]; exists && item != nil {
+				return true
+			}
+		}
+		for _, key := range []string{"additionalProperties", "uniqueItems"} {
+			if item, exists := typed[key]; exists && item != nil && item != false {
+				return true
+			}
+		}
+		for _, key := range schemaMapKeywords {
+			if entries, ok := typed[key].(map[string]any); ok {
+				for _, child := range entries {
+					if walk(child) {
 						return true
 					}
 				}
-				if walk(item) {
-					return true
-				}
 			}
-		case []any:
-			for _, item := range typed {
-				if walk(item) {
-					return true
+		}
+		for _, key := range schemaNodeKeywords {
+			if child, ok := typed[key]; ok && walk(child) {
+				return true
+			}
+		}
+		for _, key := range schemaArrayKeywords {
+			if entries, ok := typed[key].([]any); ok {
+				for _, child := range entries {
+					if walk(child) {
+						return true
+					}
 				}
 			}
 		}

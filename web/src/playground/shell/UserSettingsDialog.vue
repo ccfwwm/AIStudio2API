@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import { useTheme, type ThemePreference } from '@/theme'
 import UiDialog from '@/playground/ui/UiDialog.vue'
@@ -15,25 +15,35 @@ const themes: { value: ThemePreference; label: 'theme.light' | 'theme.dark' | 'p
     { value: 'dark', label: 'theme.dark' },
     { value: 'system', label: 'pg.themeSystem' },
   ]
-// submitKeys 与官网一致的运行快捷键选项
 const submitKeys: { value: SubmitKey; label: 'pg.submitCtrlEnter' | 'pg.submitEnter' }[] = [
   { value: 'ctrl-enter', label: 'pg.submitCtrlEnter' },
   { value: 'enter', label: 'pg.submitEnter' },
 ]
-// microphones 是浏览器列出的音频输入设备
 const microphones = ref<{ id: string; label: string }[]>([])
 
-// loadMicrophones 列出音频输入设备，未授权时设备名为空并按序号显示
+// loadMicrophones 列出音频输入设备，未授权时设备名为空并按序号显示，非安全上下文无媒体接口时跳过
 async function loadMicrophones(): Promise<void> {
-  const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
-    (device) =>
-      device.kind === 'audioinput' && device.deviceId !== '' && device.deviceId !== 'default',
-  )
-  microphones.value = devices.map((device, index) => ({
-    id: device.deviceId,
-    label: device.label || `${t('pg.microphone')} ${index + 1}`,
-  }))
+  if (!navigator.mediaDevices?.enumerateDevices) return
+  try {
+    const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
+      (device) =>
+        device.kind === 'audioinput' && device.deviceId !== '' && device.deviceId !== 'default',
+    )
+    microphones.value = devices.map((device, index) => ({
+      id: device.deviceId,
+      label: device.label || `${t('pg.microphone')} ${index + 1}`,
+    }))
+  } catch {
+    microphones.value = []
+  }
 }
+
+// shownMicrophone 是下拉框显示的麦克风，所选设备不在设备列表中时录音使用默认设备
+const shownMicrophone = computed({
+  get: () =>
+    microphones.value.some((item) => item.id === microphone.value) ? microphone.value : '',
+  set: (value: string | number | undefined) => (microphone.value = String(value ?? '')),
+})
 
 watch(open, (value) => {
   if (value) void loadMicrophones()
@@ -107,7 +117,7 @@ watch(open, (value) => {
         <div v-tooltip="t('pg.microphoneTip')">
           <UiSelect
             id="studio-microphone"
-            v-model="microphone"
+            v-model="shownMicrophone"
             class="w-full"
             :aria-label="t('pg.microphoneSelect')"
           >

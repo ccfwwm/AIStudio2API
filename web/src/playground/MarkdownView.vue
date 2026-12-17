@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import MarkdownBlock from './MarkdownBlock'
-import { IncrementalMarkdown } from './markdown'
+import { IncrementalMarkdown, katexVersion } from './markdown'
 
 const props = defineProps<{ text: string; raw?: boolean }>()
 const engine = new IncrementalMarkdown()
-// blocks 是正文的顶层块，流式增长时只有末尾块重新解析与渲染
-const blocks = computed(() => (props.raw ? [] : engine.render(props.text)))
+// blocks 是正文的顶层块，流式增长时只有末尾块重新解析与渲染，KaTeX 插件就绪后重算
+const blocks = computed(() => {
+  void katexVersion.value
+  return props.raw ? [] : engine.render(props.text)
+})
 </script>
 
 <template>
@@ -29,12 +32,6 @@ const blocks = computed(() => (props.raw ? [] : engine.render(props.text)))
   flex-direction: column;
   min-width: 100%;
   overflow-wrap: anywhere;
-}
-
-/* 顶层块离开视口时跳过渲染，含 Mermaid 图的块除外 */
-.cmark-node > :deep(:not(.ms-mermaid, :has(.ms-mermaid))) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 100px;
 }
 
 .cmark-node :deep(:is(p, li, td, th, blockquote, dt)) {
@@ -120,7 +117,7 @@ const blocks = computed(() => (props.raw ? [] : engine.render(props.text)))
   border-radius: 4px;
   background: light-dark(var(--color-v3-surface-container-high), var(--color-v3-button-container));
   color: var(--color-v3-text-on-button);
-  font-family: 'DM Mono', monospace;
+  font-family: 'DM Mono', var(--font-mono);
   font-size: 1em;
 }
 

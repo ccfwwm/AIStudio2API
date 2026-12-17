@@ -1,17 +1,26 @@
 package aistudio
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
+	"io"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+// encodeRequestedTools 编码 Playground Tool 数组，见 docs/protocol.md「函数与 Google 工具」
+// Tool 槽位（索引 = field-1）：0 codeExecution、1 functionDeclarations、3 googleSearch、
+// 5 computerUse、7 urlContext、8 mcpServers、10 googleMaps
 func encodeRequestedTools(tools Tools) ([]any, bool, error) {
 	switch tools.ToolConfig.Mode {
 	case "none":
@@ -144,6 +153,7 @@ func encodeMCPServer(server MCPServer) ([]any, error) {
 	return encoded, nil
 }
 
+// encodeSearchTool 编码 Tool field 4 GoogleSearch：[timeRange, [webSearch, imageSearch]]
 func encodeSearchTool(options GoogleSearchOptions) []any {
 	length := 1
 	if options.ImageSearch {
@@ -230,6 +240,60 @@ func restoreFunctionNames(functions []FunctionDeclaration, emit func(Event) erro
 	}
 }
 
+// toolSchemaCacheLimit 是两代工具参数缓存每代的条目上限，toolSchemaCacheMaxBytes 限制单条缓存键字节数
+const (
+	toolSchemaCacheLimit    = 1024
+	toolSchemaCacheMaxBytes = 65536
+)
+
+// encodedToolParameters 保存单个参数 Schema 的只读 Playground 编码结果与附加规则
+type encodedToolParameters struct {
+	parameters       []any
+	raw              string
+	alwaysAppendSpec bool
+}
+
+// toolParameterCache 按参数原文缓存函数声明的 Playground 编码结果，current 满时转为 previous
+// 内嵌 Mutex 保护 current 与 previous，编码与投影在锁外执行；缓存中的 parameters 只读共享
+var toolParameterCache = struct {
+	sync.Mutex
+	current, previous map[string]encodedToolParameters
+}{current: map[string]encodedToolParameters{}}
+
+func lookupEncodedToolParameters(raw json.RawMessage) (encodedToolParameters, bool) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return encodedToolParameters{}, false
+	}
+	toolParameterCache.Lock()
+	defer toolParameterCache.Unlock()
+	if entry, ok := toolParameterCache.current[string(raw)]; ok {
+		return entry, true
+	}
+	if entry, ok := toolParameterCache.previous[string(raw)]; ok {
+		rememberEncodedToolParametersLocked(string(raw), entry)
+		return entry, true
+	}
+	return encodedToolParameters{}, false
+}
+
+func rememberEncodedToolParametersLocked(key string, entry encodedToolParameters) {
+	if len(toolParameterCache.current) >= toolSchemaCacheLimit {
+		toolParameterCache.previous, toolParameterCache.current = toolParameterCache.current, make(map[string]encodedToolParameters, toolSchemaCacheLimit)
+	}
+	toolParameterCache.current[strings.Clone(key)] = entry
+}
+
+func storeEncodedToolParameters(raw json.RawMessage, entry encodedToolParameters) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return
+	}
+	toolParameterCache.Lock()
+	rememberEncodedToolParametersLocked(string(raw), entry)
+	toolParameterCache.Unlock()
+}
+
+// encodeFunctionDeclaration 编码函数声明数组 [name, description, parameters, nil, behavior?]
+// 含 Playground 不支持的 Schema 约束或 strict 模式时，将完整 JSON Schema 附入 description
 func encodeFunctionDeclaration(declaration FunctionDeclaration) ([]any, error) {
 	if declaration.Name == "" {
 		return nil, fmt.Errorf("function declaration 缺少名称")
@@ -238,30 +302,48 @@ func encodeFunctionDeclaration(declaration FunctionDeclaration) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := normalizeFunctionParameters(declaration.Parameters)
-	if err != nil {
-		return nil, fmt.Errorf("parameters: %w", err)
-	}
-	inlined := inlineSchemaRefs(raw)
-	parameters, encodingError := encodeJSONSchema(inlined)
-	description := declaration.Description
-	if encodingError != nil {
-		var schema any
-		_ = json.Unmarshal(inlined, &schema)
-		shape, _ := json.Marshal(toolSchemaShape(schema))
-		parameters, err = encodeJSONSchema(shape)
+	entry, cached := lookupEncodedToolParameters(declaration.Parameters)
+	if !cached {
+		raw, err := normalizeFunctionParameters(declaration.Parameters)
 		if err != nil {
 			return nil, fmt.Errorf("parameters: %w", err)
 		}
+		ordered := raw
+		if bytes.Contains(declaration.Parameters, schemaPropertiesToken) {
+			ordered, err = normalizeFunctionParameters(schemaWithPropertyOrdering(declaration.Parameters))
+			if err != nil {
+				return nil, fmt.Errorf("parameters: %w", err)
+			}
+		}
+		inlined := inlineSchemaRefs(ordered)
+		parameters, encodingError := encodeJSONSchema(inlined)
+		if encodingError != nil {
+			var schema any
+			_ = json.Unmarshal(inlined, &schema)
+			shape, _ := json.Marshal(toolSchemaShape(schema))
+			parameters, err = encodeJSONSchema(shape)
+			if err != nil {
+				return nil, fmt.Errorf("parameters: %w", err)
+			}
+		}
+		rawString := string(raw)
+		alwaysAppend := encodingError != nil || schemaWireNeedsBuild(parameters) || jsonSchemaBeyondPlayground(inlined) || strings.Contains(rawString, `"additionalProperties"`) || strings.Contains(rawString, `"$ref"`) || schemaHasEmptyEnum(raw)
+		projectToolSchema(parameters)
+		entry = encodedToolParameters{
+			parameters:       parameters,
+			raw:              rawString,
+			alwaysAppendSpec: alwaysAppend,
+		}
+		storeEncodedToolParameters(declaration.Parameters, entry)
 	}
-	if encodingError != nil || schemaWireNeedsBuild(parameters) || declaration.Strict || strings.Contains(string(raw), `"additionalProperties"`) || strings.Contains(string(raw), `"prefixItems"`) || strings.Contains(string(raw), `"exclusiveMinimum"`) || strings.Contains(string(raw), `"propertyNames"`) || strings.Contains(string(raw), `"$ref"`) || schemaHasEmptyEnum(raw) {
-		description += "\nArguments must follow this JSON Schema: " + string(raw)
+	description := declaration.Description
+	if entry.alwaysAppendSpec || declaration.Strict {
+		description += "\nArguments must follow this JSON Schema: " + entry.raw
 	}
-	projectToolSchema(parameters)
 	if behavior != "" {
-		return []any{declaration.Name, description, parameters, nil, behaviorValue}, nil
+		return []any{declaration.Name, description, entry.parameters, nil, behaviorValue}, nil
 	}
-	return []any{declaration.Name, description, parameters}, nil
+	return []any{declaration.Name, description, entry.parameters}, nil
 }
 
 // toolSchemaShape 提取工具参数的层级与类型供 Playground 编码
@@ -347,7 +429,8 @@ func toolSchemaShape(value any) map[string]any {
 	return result
 }
 
-// projectToolSchema 补齐 Playground 载体类型并保留联合分支
+// projectToolSchema 为 Playground 补齐无类型节点（type=0 兜底为 1=STRING 或首个联合分支类型）
+// 递归遍历 5(items)、6(properties)、16..18(oneOf/anyOf/allOf)、19(not) 槽位
 func projectToolSchema(wire []any) {
 	for _, index := range []int{5, 19} {
 		if len(wire) > index && wire[index] != nil {
@@ -428,13 +511,159 @@ func decodeFunctionCall(raw json.RawMessage, path string, evidence json.RawMessa
 	return call, nil
 }
 
-// encodeWireStructJSON 与 Build 相同把 JSON 值编码为 Struct，非对象值放在 result 字段
+// encodeWireStructJSON 把 JSON 值编码为 Struct，对象成员按官网页面 JSON.parse 后的键顺序排列，非对象值放在 result 字段
 func encodeWireStructJSON(raw json.RawMessage) ([]any, error) {
-	object, err := buildJSONObject(raw)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return []any{}, nil
+	}
+	value, err := parseOrderedJSON(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("必须是 JSON: %w", err)
 	}
-	return encodeWireStruct(object.(map[string]any)), nil
+	object, ok := value.(orderedObject)
+	if !ok {
+		object = orderedObject{{key: "result", value: value}}
+	}
+	return encodeOrderedStruct(object), nil
+}
+
+// orderedMember 是 JSON 对象的一个成员
+type orderedMember struct {
+	key   string
+	value any
+}
+
+// orderedObject 是按 JavaScript 对象键顺序排列成员的 JSON 对象：数组下标形式的键按数值升序在前，其余键按首次出现的顺序，重复的键取最后一个值
+type orderedObject []orderedMember
+
+// parseOrderedJSON 解析单个 JSON 值：对象转为 orderedObject，数字转为 float64
+// 输入不合法或含尾随内容时返回 json.Unmarshal 的错误
+func parseOrderedJSON(raw []byte) (any, error) {
+	decoder := jsontext.NewDecoder(bytes.NewBuffer(raw), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	value, err := decodeOrderedJSON(decoder)
+	if _, end := decoder.ReadToken(); err != nil || end != io.EOF {
+		if !json.Valid(raw) {
+			var value any
+			return nil, json.Unmarshal(raw, &value)
+		}
+		return nil, err
+	}
+	return value, nil
+}
+
+// decodeOrderedJSON 从 decoder 读取一个 JSON 值，对象转为 orderedObject，数字转为 float64
+// 超出 float64 范围的数字返回 json.Unmarshal 的错误
+func decodeOrderedJSON(decoder *jsontext.Decoder) (any, error) {
+	token, err := decoder.ReadToken()
+	if err != nil {
+		return nil, err
+	}
+	switch token.Kind() {
+	case '[':
+		values := []any{}
+		for decoder.PeekKind() != ']' {
+			value, err := decodeOrderedJSON(decoder)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, value)
+		}
+		_, err := decoder.ReadToken()
+		return values, err
+	case '{':
+		object := orderedObject{}
+		positions := map[string]int{}
+		for decoder.PeekKind() != '}' {
+			keyToken, err := decoder.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			key := keyToken.String()
+			value, err := decodeOrderedJSON(decoder)
+			if err != nil {
+				return nil, err
+			}
+			if position, ok := positions[key]; ok {
+				object[position].value = value
+				continue
+			}
+			positions[key] = len(object)
+			object = append(object, orderedMember{key: key, value: value})
+		}
+		if _, err := decoder.ReadToken(); err != nil {
+			return nil, err
+		}
+		slices.SortStableFunc(object, func(left, right orderedMember) int { return compareObjectKeys(left.key, right.key) })
+		return object, nil
+	case '"':
+		return token.String(), nil
+	case '0':
+		number, err := token.Float()
+		if err != nil {
+			return nil, json.Unmarshal([]byte(token.String()), new(float64))
+		}
+		return number, nil
+	case 't':
+		return true, nil
+	case 'f':
+		return false, nil
+	}
+	return nil, nil
+}
+
+// objectKeys 返回 JSON 对象 raw 的键名，按官网页面 JSON.parse 后的键顺序排列，成员值不解码
+func objectKeys(raw []byte) []string {
+	decoder := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	keys := []string{}
+	seen := map[string]bool{}
+	_, _ = decoder.ReadToken()
+	for decoder.PeekKind() == '"' {
+		token, _ := decoder.ReadToken()
+		if key := token.String(); !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+		_ = decoder.SkipValue()
+	}
+	slices.SortStableFunc(keys, compareObjectKeys)
+	return keys
+}
+
+// compareObjectKeys 按 JavaScript 对象键顺序比较两个键：数组下标形式的键按数值升序排在其余键之前，其余键保持原顺序
+func compareObjectKeys(left, right string) int {
+	leftIndex, leftOK := arrayIndexKey(left)
+	rightIndex, rightOK := arrayIndexKey(right)
+	switch {
+	case leftOK && rightOK:
+		return cmp.Compare(leftIndex, rightIndex)
+	case leftOK:
+		return -1
+	case rightOK:
+		return 1
+	}
+	return 0
+}
+
+// arrayIndexKey 返回 JavaScript 视为数组下标的对象键的数值
+func arrayIndexKey(key string) (uint64, bool) {
+	if key == "" || len(key) > 1 && key[0] == '0' {
+		return 0, false
+	}
+	index, err := strconv.ParseUint(key, 10, 32)
+	return index, err == nil && index < math.MaxUint32
+}
+
+// encodeOrderedStruct 按成员顺序把 orderedObject 编码为 Struct
+func encodeOrderedStruct(object orderedObject) []any {
+	if len(object) == 0 {
+		return []any{}
+	}
+	entries := make([]any, 0, len(object))
+	for _, member := range object {
+		entries = append(entries, []any{member.key, encodeWireValue(member.value)})
+	}
+	return []any{entries}
 }
 
 func encodeWireStruct(object map[string]any) []any {
@@ -453,6 +682,7 @@ func encodeWireStruct(object map[string]any) []any {
 	return []any{entries}
 }
 
+// encodeWireValue 编码 google.protobuf.Value oneof：0 null、1 number、2 string、3 bool、4 struct、5 list
 func encodeWireValue(value any) []any {
 	switch typed := value.(type) {
 	case nil:
@@ -465,6 +695,8 @@ func encodeWireValue(value any) []any {
 		return []any{nil, nil, nil, typed}
 	case map[string]any:
 		return []any{nil, nil, nil, nil, encodeWireStruct(typed)}
+	case orderedObject:
+		return []any{nil, nil, nil, nil, encodeOrderedStruct(typed)}
 	case []any:
 		values := make([]any, 0, len(typed))
 		for _, item := range typed {
@@ -474,6 +706,12 @@ func encodeWireValue(value any) []any {
 	default:
 		panic(fmt.Sprintf("json.Unmarshal 返回未识别类型 %T", value))
 	}
+}
+
+// wireArray 返回本服务编码的 GenerateContent 正文中数组 raw 的各元素，与 raw 共用字节，raw 不是数组时返回 false
+func wireArray(raw []byte) ([]json.RawMessage, bool) {
+	values, err := splitArray(raw, "$", nil, nil)
+	return values, err == nil
 }
 
 func decodeWireStruct(raw json.RawMessage, path string, evidence json.RawMessage) (json.RawMessage, error) {
@@ -521,6 +759,7 @@ func decodeWireStructObject(raw json.RawMessage, path string, evidence json.RawM
 	return object, nil
 }
 
+// decodeWireValue 解码 google.protobuf.Value oneof（槽位 0..5 互斥且必须恰好设置一项）
 func decodeWireValue(raw json.RawMessage, path string, evidence json.RawMessage) (any, error) {
 	fields, err := rawArray(raw, path, evidence)
 	if err != nil {

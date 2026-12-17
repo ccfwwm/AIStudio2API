@@ -1,11 +1,10 @@
-import { jsonBody } from '@/api'
 import { useConsole } from '@/console'
 import type { Model } from '@/types'
+import { blobToBase64, hasCachedAttachmentBlob, loadAttachmentBlob } from './media-store'
 import { Capability, hasCode, isAgent, isOmniModel, toolCodes, type Tool } from './catalog'
 import type { Protocol } from './protocols'
 import type { AgentEnvironment, Part, RunSettings, Source, Support, Turn } from './types'
 
-// GenerateRequest 是一次 Gemini API 生成请求的正文
 export interface GenerateRequest {
   contents: { role: 'user' | 'model'; parts: Part[] }[]
   systemInstruction?: { parts: { text: string }[] }
@@ -15,7 +14,6 @@ export interface GenerateRequest {
   toolConfig?: { includeServerSideToolInvocations: boolean }
 }
 
-// toolPayloads 是各工具在 Gemini API tools 中的写法
 export const toolPayloads: Partial<Record<Tool, Record<string, unknown>>> = {
   code_execution: { codeExecution: {} },
   google_search: { googleSearch: {} },
@@ -23,7 +21,6 @@ export const toolPayloads: Partial<Record<Tool, Record<string, unknown>>> = {
   google_maps: { googleMaps: {} },
 }
 
-// parseJSON 解析编辑器中的 JSON 文本，空文本或无效 JSON 返回 undefined
 function parseJSON(text: string): unknown {
   if (text.trim() === '') return undefined
   try {
@@ -45,7 +42,6 @@ function requestContents(turns: readonly Turn[], omni: boolean): GenerateRequest
     .filter((turn) => turn.parts.length > 0)
 }
 
-// omitVideoSettings 返回去掉视频截取、帧率与处理方式的片段
 function omitVideoSettings({
   videoMetadata: _metadata,
   mediaProcessing: _mode,
@@ -54,7 +50,7 @@ function omitVideoSettings({
   return part
 }
 
-// apiPart 返回去掉试用页显示字段的片段：已上传 Drive 的附件只发送文件引用，内联数据只用于本页预览，内联附件的文件名写为 inlineData.displayName
+// apiPart 返回去掉试用页显示字段与 mediaId 的片段：已上传 Drive 的附件只发送文件引用，内联附件的文件名写为 inlineData.displayName
 export function apiPart({
   fileName,
   fileExpires: _fileExpires,
@@ -65,8 +61,43 @@ export function apiPart({
     const { inlineData: _preview, ...uploaded } = part
     return uploaded
   }
-  if (fileName === undefined || part.inlineData === undefined) return part
-  return { ...part, inlineData: { ...part.inlineData, displayName: fileName } }
+  if (part.inlineData === undefined) return part
+  const { mediaId: _mediaId, ...inline } = part.inlineData
+  return {
+    ...part,
+    inlineData: fileName === undefined ? inline : { ...inline, displayName: fileName },
+  }
+}
+
+function needsInlineHydration(part: Part): boolean {
+  const inline = part.inlineData
+  return (
+    part.fileData === undefined &&
+    inline !== undefined &&
+    inline.data === '' &&
+    (inline.mediaId !== undefined || hasCachedAttachmentBlob(inline))
+  )
+}
+
+export async function hydratePart(part: Part, signal: AbortSignal | null = null): Promise<Part> {
+  if (!needsInlineHydration(part)) return part
+  const data = await blobToBase64(await loadAttachmentBlob(part, signal), signal)
+  return { ...part, inlineData: { ...part.inlineData!, data } }
+}
+
+export function hydrateRequestTurns(
+  turns: readonly Turn[],
+  signal: AbortSignal | null = null,
+): Promise<Turn[]> {
+  return Promise.all(
+    turns.map(async (turn) => {
+      if (!turn.parts.some(needsInlineHydration)) return turn
+      return {
+        ...turn,
+        parts: await Promise.all(turn.parts.map((part) => hydratePart(part, signal))),
+      }
+    }),
+  )
 }
 
 // buildRequest 按模型能力把运行设置写为 Gemini API 请求，模型不支持的设置不发送，采样参数按所设值发送
@@ -160,7 +191,6 @@ export function buildRequest(
   return request
 }
 
-// agentFields 返回 agent 请求的 agent_config 与 environment 字段，都不需要时为 undefined
 export function agentFields(
   settings: RunSettings,
   model: Model | undefined,
@@ -176,7 +206,9 @@ export function agentFields(
   }
 }
 
-// agentConfig 按官方 Interactions REST 写出 agent 的 agent_config：Antigravity 为所选模型与 token 上限，都未设置时不发送；Deep Research 按思考摘要、可视化与协作规划的能力码写出这三项；其余模型不发送
+// agentConfig 按官方 Interactions REST 生成 agent_config：
+// - Antigravity 写出所选模型与 token 上限，两者均未设置时不发送
+// - Deep Research 按思考摘要、可视化与协作规划能力码写出对应字段，其余模型不发送
 function agentConfig(
   settings: RunSettings,
   model: Model | undefined,
@@ -202,7 +234,8 @@ function agentConfig(
   return Object.keys(config).length > 0 ? { type: 'deep-research', ...config } : undefined
 }
 
-// agentEnvironment 按官方 Interactions REST 写出运行设置中的环境：已有环境与官网一样只发环境 ID，新环境带源或规则时为 remote 环境对象，没有规则时不发送 network，什么都没设置时不发送
+// agentEnvironment 按官方 Interactions REST 生成运行环境：
+// 已有环境仅发环境 ID；新环境在存在源或白名单规则时生成 remote 对象，无规则时省略 network
 function agentEnvironment(
   environment: AgentEnvironment,
 ): string | Record<string, unknown> | undefined {
@@ -235,7 +268,8 @@ function agentEnvironment(
   }
 }
 
-// continuation 与官网一样选取 Interactions 续接的起点：以 Interactions 发送且最后一个模型轮带交互 ID 时，以该 ID 续接并只发送其后的轮次，否则发送全部轮次
+// continuation 按官网规则选取 Interactions 续接起点：
+// 使用 Interactions 且末个模型轮含交互 ID 时以该 ID 续接并仅发送其后轮次，否则发送全部轮次
 export function continuation(
   protocol: Protocol,
   turns: readonly Turn[],
@@ -245,14 +279,16 @@ export function continuation(
   return { previous, turns: previous === undefined ? turns : turns.slice(index + 1) }
 }
 
-// StreamUpdate 是一次流式事件带来的变化，interactionId 是 Interactions 完成时的交互 ID
+// StreamUpdate 是一次流式事件带来的变化，interactionId 与 environmentId 是 Interactions 完成时的交互 ID 与远程环境 ID
 export interface StreamUpdate {
   parts: Part[]
   interactionId?: string
+  environmentId?: string
   finishReason?: string
   tokens?: number
   thoughtTokens?: number
   promptTokens?: number
+  cachedTokens?: number
   sources?: Source[]
   supports?: Support[]
   searchQueries?: string[]
@@ -264,23 +300,24 @@ export function failureText(error: unknown, unreachable: string, failed = '{deta
   return (error instanceof TypeError ? unreachable : failed).replace('{detail}', detail)
 }
 
-// apiKey 返回 Playground 请求使用的本服务 API key
 export function apiKey(): string {
   return (useConsole().config.value?.proxy_api_key ?? '').split(',')[0]!.trim()
 }
 
-// errorMessage 读取 Gemini API 错误正文中的说明
+// errorMessage 读取 Gemini API 错误正文中的说明，Interactions 的错误正文是数组包装的
 export async function errorMessage(response: Response): Promise<string> {
   const text = await response.text()
   try {
-    const value = JSON.parse(text) as { error?: { message?: string } }
-    return value.error?.message ?? text
+    const parsed = JSON.parse(text) as
+      | { error?: { message?: string } }
+      | { error?: { message?: string } }[]
+    const value = Array.isArray(parsed) ? parsed[0] : parsed
+    return value?.error?.message ?? text
   } catch {
     return text || response.statusText
   }
 }
 
-// GeminiChunk 是 streamGenerateContent 的一个事件
 interface GeminiChunk {
   error?: { code?: number; message?: string }
   candidates?: {
@@ -298,12 +335,12 @@ interface GeminiChunk {
   promptFeedback?: { blockReason?: string }
   usageMetadata?: {
     promptTokenCount?: number
+    cachedContentTokenCount?: number
     candidatesTokenCount?: number
     thoughtsTokenCount?: number
   }
 }
 
-// streamUpdate 提取 generateContent 事件或响应中的片段、结束原因、用量与依据来源
 export function streamUpdate(raw: unknown): StreamUpdate {
   const value = raw as GeminiChunk
   const candidate = value.candidates?.[0]
@@ -316,6 +353,8 @@ export function streamUpdate(raw: unknown): StreamUpdate {
   }
   if (usage?.thoughtsTokenCount !== undefined) update.thoughtTokens = usage.thoughtsTokenCount
   if (usage?.promptTokenCount !== undefined) update.promptTokens = usage.promptTokenCount
+  if (usage?.cachedContentTokenCount !== undefined)
+    update.cachedTokens = usage.cachedContentTokenCount
   const grounding = candidate?.groundingMetadata
   if (grounding?.groundingChunks) {
     update.sources = grounding.groundingChunks
@@ -355,24 +394,59 @@ export function appendParts(parts: Part[], incoming: readonly Part[]): void {
   }
 }
 
-// countTokens 调用本服务 countTokens 计算当前对话的输入 token
-export async function countTokens(
+export interface TokenCountResult {
+  totalTokens: number
+  systemTokens?: number
+  contentTokens?: number[]
+}
+
+interface RawTokenPart {
+  partTokens?: number[]
+  roleTokens?: number
+}
+
+function sumTokenPart(item: RawTokenPart | undefined): number | undefined {
+  if (!item || (item.partTokens === undefined && item.roleTokens === undefined)) return undefined
+  return (item.partTokens ?? []).reduce((sum, count) => sum + count, 0) + (item.roleTokens ?? 0)
+}
+
+export async function countTokensDetailed(
   modelID: string,
   apiKey: string,
   request: GenerateRequest,
   signal: AbortSignal,
-): Promise<number> {
+): Promise<TokenCountResult> {
   const headers = new Headers({ 'Content-Type': 'application/json' })
   if (apiKey !== '') headers.set('x-goog-api-key', apiKey)
   const response = await fetch(`/v1beta/models/${encodeURIComponent(modelID)}:countTokens`, {
     method: 'POST',
     headers,
     signal,
-    body: jsonBody({
+    body: JSON.stringify({
       generateContentRequest: { model: `models/${modelID}`, ...request },
     }),
   })
   if (!response.ok) throw new Error(await errorMessage(response))
-  const value = (await response.json()) as { totalTokens?: number }
-  return value.totalTokens ?? 0
+  const value = (await response.json()) as {
+    totalTokens?: number
+    systemInstructionsTokens?: RawTokenPart
+    contentTokens?: RawTokenPart[]
+  }
+  const systemTokens = sumTokenPart(value.systemInstructionsTokens)
+  const contentTokens = value.contentTokens?.map((item) => sumTokenPart(item) ?? 0)
+  return {
+    totalTokens: value.totalTokens ?? 0,
+    ...(systemTokens !== undefined && { systemTokens }),
+    ...(contentTokens !== undefined && { contentTokens }),
+  }
+}
+
+export async function countTokens(
+  modelID: string,
+  apiKey: string,
+  request: GenerateRequest,
+  signal: AbortSignal,
+): Promise<number> {
+  const result = await countTokensDetailed(modelID, apiKey, request, signal)
+  return result.totalTokens
 }

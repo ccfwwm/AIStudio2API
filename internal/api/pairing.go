@@ -12,10 +12,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// pairingTokenLifetime 是远程配对令牌的有效期
 const pairingTokenLifetime = 10 * time.Minute
 
-// PairingToken 是远程配对令牌与到期时间
 type PairingToken struct {
 	Token     string    `json:"token"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -24,7 +22,8 @@ type PairingToken struct {
 // AccountStateInput 是远程配对上传或管理端 Cookie 导入的账户认证状态与 Camoufox 指纹
 type AccountStateInput struct {
 	Label        string                `json:"label"`
-	Proxy        string                `json:"proxy,omitempty"`
+	Note         string                `json:"note,omitempty"`
+	Proxy        string                `json:"-"`
 	Locale       string                `json:"locale"`
 	Timezone     string                `json:"timezone"`
 	AuthUser     int                   `json:"auth_user"`
@@ -49,11 +48,16 @@ type PairingRenewalInput struct {
 // admin boundary. The runtime verifies the Google identity before replacing state.
 func (s *server) handleUpdateAccountSession(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var input AccountStateInput
-	if err := decodeJSON(r, &input); err != nil {
+	var raw struct {
+		AccountStateInput
+		Proxy string `json:"proxy,omitempty"`
+	}
+	if err := decodeJSON(r, &raw); err != nil {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", "Invalid account state")
 		return
 	}
+	input := raw.AccountStateInput
+	input.Proxy = raw.Proxy
 	account, err := s.config.Admin.UpdateAccountSession(r.Context(), r.PathValue("id"), input)
 	if err != nil {
 		writeAdminUpstreamError(w, err)
@@ -63,12 +67,12 @@ func (s *server) handleUpdateAccountSession(w http.ResponseWriter, r *http.Reque
 }
 
 // pairingTokens 保存当前唯一有效的配对令牌
+// 约束：mu 保护 current；每次 issue 会覆盖旧令牌使其失效
 type pairingTokens struct {
 	mu      sync.Mutex
 	current PairingToken
 }
 
-// issue 生成新令牌并使旧令牌失效
 func (tokens *pairingTokens) issue(now time.Time) PairingToken {
 	tokens.mu.Lock()
 	defer tokens.mu.Unlock()
@@ -76,20 +80,17 @@ func (tokens *pairingTokens) issue(now time.Time) PairingToken {
 	return tokens.current
 }
 
-// active 返回当前令牌及其是否仍在有效期内
 func (tokens *pairingTokens) active(now time.Time) (PairingToken, bool) {
 	tokens.mu.Lock()
 	defer tokens.mu.Unlock()
 	return tokens.current, now.Before(tokens.current.ExpiresAt)
 }
 
-// valid 判断令牌是否为当前未过期的配对令牌
 func (tokens *pairingTokens) valid(token string, now time.Time) bool {
 	current, ok := tokens.active(now)
 	return ok && subtle.ConstantTimeCompare([]byte(token), []byte(current.Token)) == 1
 }
 
-// handleActivePairing 返回仍在有效期内的远程配对令牌，没有时返回 404
 func (s *server) handleActivePairing(w http.ResponseWriter, _ *http.Request) {
 	token, ok := s.pairing.active(time.Now())
 	if !ok {
@@ -99,7 +100,6 @@ func (s *server) handleActivePairing(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, token)
 }
 
-// handleCreatePairing 生成远程配对令牌
 func (s *server) handleCreatePairing(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusCreated, s.pairing.issue(time.Now()))
 }

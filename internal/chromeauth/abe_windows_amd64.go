@@ -3,21 +3,25 @@
 package chromeauth
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-// Supported 表示本平台能从 Chrome 导入账户
+// Supported 表示当前平台是否支持从本机 Chrome 导入账户（仅 Windows amd64 为 true）
 const Supported = true
 
 const (
@@ -28,6 +32,7 @@ const (
 	abeKeyFileName      = "abe_key.bin"
 	abePollInterval     = 100 * time.Millisecond
 	abeInjectionTimeout = 30 * time.Second
+	abeCleanupTimeout   = 5 * time.Second
 )
 
 const (
@@ -40,17 +45,20 @@ const (
 )
 
 var (
-	kernel32               = windows.NewLazySystemDLL("kernel32.dll")
-	procVirtualAllocEx     = kernel32.NewProc("VirtualAllocEx")
-	procWriteProcessMemory = kernel32.NewProc("WriteProcessMemory")
-	procCreateRemoteThread = kernel32.NewProc("CreateRemoteThread")
-	procLoadLibraryW       = kernel32.NewProc("LoadLibraryW")
+	kernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	procVirtualAllocEx         = kernel32.NewProc("VirtualAllocEx")
+	procWriteProcessMemory     = kernel32.NewProc("WriteProcessMemory")
+	procCreateRemoteThread     = kernel32.NewProc("CreateRemoteThread")
+	procLoadLibraryW           = kernel32.NewProc("LoadLibraryW")
+	versionDLL                 = windows.NewLazySystemDLL("version.dll")
+	procGetFileVersionInfoSize = versionDLL.NewProc("GetFileVersionInfoSizeW")
+	procGetFileVersionInfo     = versionDLL.NewProc("GetFileVersionInfoW")
+	procVerQueryValue          = versionDLL.NewProc("VerQueryValueW")
 )
 
 //go:embed native/abe_helper_amd64.bin
 var abeHelperDLL []byte
 
-// retrieveV20Key 读取 Chrome App-Bound v20 主密钥
 func retrieveV20Key(chromeRoot string) ([]byte, error) {
 	encrypted, err := readAppBoundCiphertext(chromeRoot)
 	if err != nil {
@@ -63,7 +71,6 @@ func retrieveV20Key(chromeRoot string) ([]byte, error) {
 	return decryptAppBoundCiphertext(chromePath, encrypted)
 }
 
-// readAppBoundCiphertext 从 Local State 提取 APPB 密文
 func readAppBoundCiphertext(chromeRoot string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Join(chromeRoot, "Local State"))
 	if err != nil {
@@ -91,23 +98,129 @@ func readAppBoundCiphertext(chromeRoot string) ([]byte, error) {
 	return decoded[len(appBoundPrefix):], nil
 }
 
-// findChromeExecutable 定位稳定版 Chrome 可执行文件
 func findChromeExecutable() (string, error) {
-	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
-		path, err := chromeExecutableFromRegistry(root)
-		if err == nil {
-			return path, nil
-		}
-	}
-	for _, path := range chromeExecutableFallbacks() {
-		if fileInfo, err := os.Stat(path); err == nil && !fileInfo.IsDir() {
-			return path, nil
-		}
-	}
-	return "", fmt.Errorf("找不到 chrome.exe")
+	return findChromeExecutableWith(chromeExecutableFromRegistry, chromeExecutableFallbacks())
 }
 
-// chromeExecutableFromRegistry 读取 Windows App Paths
+func findChromeExecutableWith(fromRegistry func(registry.Key) (string, error), fallbacks []string) (string, error) {
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		path, err := fromRegistry(root)
+		if err == nil && isGoogleChromeExecutable(path) {
+			return path, nil
+		}
+	}
+	for _, path := range fallbacks {
+		if isGoogleChromeExecutable(path) {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("找不到官方 Google Chrome chrome.exe")
+}
+
+func isGoogleChromeExecutable(path string) bool {
+	if fileInfo, err := os.Stat(path); err != nil || fileInfo.IsDir() {
+		return false
+	}
+	pathUTF16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false
+	}
+	var handle uint32
+	size, _, _ := procGetFileVersionInfoSize.Call(
+		uintptr(unsafe.Pointer(pathUTF16)),
+		uintptr(unsafe.Pointer(&handle)),
+	)
+	if size == 0 {
+		return false
+	}
+	block := make([]byte, size)
+	ok, _, _ := procGetFileVersionInfo.Call(
+		uintptr(unsafe.Pointer(pathUTF16)),
+		0,
+		size,
+		uintptr(unsafe.Pointer(&block[0])),
+	)
+	if ok == 0 {
+		return false
+	}
+	for _, langCodePage := range versionTranslations(block) {
+		company := strings.TrimSpace(versionStringValue(block, fmt.Sprintf(`\StringFileInfo\%s\CompanyName`, langCodePage)))
+		product := strings.TrimSpace(versionStringValue(block, fmt.Sprintf(`\StringFileInfo\%s\ProductName`, langCodePage)))
+		if (strings.EqualFold(company, "Google LLC") || strings.EqualFold(company, "Google Inc.")) &&
+			strings.EqualFold(product, "Google Chrome") {
+			return true
+		}
+	}
+	return false
+}
+
+// versionTranslations 解析 PE 翻译表 (lang, codePage) 对，缺失时回退到 040904b0（en-US / Unicode）
+func versionTranslations(block []byte) []string {
+	subBlock, err := windows.UTF16PtrFromString(`\VarFileInfo\Translation`)
+	if err != nil {
+		return []string{"040904b0"}
+	}
+	var ptr uintptr
+	var length uint32
+	ok, _, _ := procVerQueryValue.Call(
+		uintptr(unsafe.Pointer(&block[0])),
+		uintptr(unsafe.Pointer(subBlock)),
+		uintptr(unsafe.Pointer(&ptr)),
+		uintptr(unsafe.Pointer(&length)),
+	)
+	defer runtime.KeepAlive(block)
+	base := uintptr(unsafe.Pointer(&block[0]))
+	if ok == 0 || ptr < base || length < 4 {
+		return []string{"040904b0"}
+	}
+	offset := int(ptr - base)
+	size := int(length)
+	if offset < 0 || offset+size > len(block) {
+		return []string{"040904b0"}
+	}
+	count := size / 4
+	raw := block[offset : offset+count*4]
+	translations := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		lang := binary.LittleEndian.Uint16(raw[i*4 : i*4+2])
+		codePage := binary.LittleEndian.Uint16(raw[i*4+2 : i*4+4])
+		translations = append(translations, fmt.Sprintf("%04x%04x", lang, codePage))
+	}
+	return translations
+}
+
+// versionStringValue 读取 PE 版本字符串；VerQueryValueW 对字符串项返回的 length 为 UTF-16 码元数而非字节数
+func versionStringValue(block []byte, path string) string {
+	subBlock, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return ""
+	}
+	var ptr uintptr
+	var length uint32
+	ok, _, _ := procVerQueryValue.Call(
+		uintptr(unsafe.Pointer(&block[0])),
+		uintptr(unsafe.Pointer(subBlock)),
+		uintptr(unsafe.Pointer(&ptr)),
+		uintptr(unsafe.Pointer(&length)),
+	)
+	defer runtime.KeepAlive(block)
+	base := uintptr(unsafe.Pointer(&block[0]))
+	if ok == 0 || ptr < base || length == 0 {
+		return ""
+	}
+	offset := int(ptr - base)
+	byteLen := int(length) * 2
+	if offset < 0 || offset+byteLen > len(block) {
+		return ""
+	}
+	units := make([]uint16, int(length))
+	raw := block[offset : offset+byteLen]
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
+	}
+	return windows.UTF16ToString(units)
+}
+
 func chromeExecutableFromRegistry(root registry.Key) (string, error) {
 	key, err := registry.OpenKey(root, `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe`, registry.QUERY_VALUE)
 	if err != nil {
@@ -118,7 +231,7 @@ func chromeExecutableFromRegistry(root registry.Key) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	value = strings.TrimSpace(value)
+	value = strings.Trim(strings.TrimSpace(value), `"`)
 	if value == "" {
 		return "", fmt.Errorf("Chrome App Paths 为空")
 	}
@@ -128,7 +241,6 @@ func chromeExecutableFromRegistry(root registry.Key) (string, error) {
 	return value, nil
 }
 
-// chromeExecutableFallbacks 返回常见安装位置
 func chromeExecutableFallbacks() []string {
 	paths := make([]string, 0, 3)
 	if programFiles := strings.TrimSpace(os.Getenv("ProgramFiles")); programFiles != "" {
@@ -143,13 +255,14 @@ func chromeExecutableFallbacks() []string {
 	return paths
 }
 
-// decryptAppBoundCiphertext 在独立 Chrome 进程内解密主密钥
+// decryptAppBoundCiphertext 拉起挂起的官方 Chrome 进程并注入内置 helper DLL，在 chrome.exe 身份下调用 IElevator 解密主密钥
+// 通过环境变量传入 base64 密文与输出文件路径，轮询结果文件（成功为 32 字节明文密钥，失败以 "ERR " 开头）
 func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, error) {
 	tempDir, err := os.MkdirTemp("", "aistudio2api-abe-*")
 	if err != nil {
 		return nil, fmt.Errorf("创建 ABE 临时目录: %w", err)
 	}
-	defer os.RemoveAll(tempDir)
+	defer removeABETempDir(tempDir)
 
 	helperPath := filepath.Join(tempDir, abeHelperDLLName)
 	outputPath := filepath.Join(tempDir, abeKeyFileName)
@@ -157,12 +270,10 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 		return nil, fmt.Errorf("写入 ABE helper: %w", err)
 	}
 
-	restoreEnv := setTemporaryEnv(map[string]string{
-		abeInputEnv:  base64.StdEncoding.EncodeToString(encrypted),
-		abeOutputEnv: outputPath,
+	process, thread, err := startHiddenChrome(chromePath, filepath.Join(tempDir, "profile"), []string{
+		abeInputEnv + "=" + base64.StdEncoding.EncodeToString(encrypted),
+		abeOutputEnv + "=" + outputPath,
 	})
-	process, thread, err := startHiddenChrome(chromePath, filepath.Join(tempDir, "profile"))
-	restoreEnv()
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +289,6 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 	if _, err := windows.ResumeThread(thread); err != nil {
 		return nil, fmt.Errorf("启动临时 Chrome: %w", err)
 	}
-	time.Sleep(750 * time.Millisecond)
 	if err := injectDLL(process, helperPath); err != nil {
 		return nil, err
 	}
@@ -186,7 +296,7 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 	for time.Now().Before(deadline) {
 		data, err := os.ReadFile(outputPath)
 		if err == nil {
-			if len(data) != 32 {
+			if bytes.HasPrefix(data, []byte("ERR ")) || len(data) != 32 {
 				return nil, fmt.Errorf("Chrome ABE helper 返回异常: %s", strings.TrimSpace(string(data)))
 			}
 			return data, nil
@@ -196,7 +306,16 @@ func decryptAppBoundCiphertext(chromePath string, encrypted []byte) ([]byte, err
 	return nil, fmt.Errorf("Chrome ABE helper 超时")
 }
 
-// createKillOnCloseJob 将临时 Chrome 进程树绑定到独立 Job
+// removeABETempDir 删除 ABE 临时目录，失败时每 abePollInterval 重试，最多 abeCleanupTimeout
+// 约束：临时 Chrome 的主进程退出后，Job 内子进程（如 StorageService）在退出前仍以不可共享删除的方式打开 profile 中的文件
+func removeABETempDir(dir string) {
+	deadline := time.Now().Add(abeCleanupTimeout)
+	for os.RemoveAll(dir) != nil && time.Now().Before(deadline) {
+		time.Sleep(abePollInterval)
+	}
+}
+
+// createKillOnCloseJob 将临时 Chrome 绑定到 Kill-on-Close Job，确保关闭或异常退出时一并终止其子进程
 func createKillOnCloseJob(process windows.Handle) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -220,7 +339,6 @@ func createKillOnCloseJob(process windows.Handle) (windows.Handle, error) {
 	return job, nil
 }
 
-// closeChromeProcess 终止临时 Chrome 进程树并释放句柄
 func closeChromeProcess(job windows.Handle, process windows.Handle, thread windows.Handle) {
 	_ = windows.TerminateJobObject(job, 0)
 	_, _ = windows.WaitForSingleObject(process, uint32((5 * time.Second).Milliseconds()))
@@ -229,33 +347,9 @@ func closeChromeProcess(job windows.Handle, process windows.Handle, thread windo
 	windows.CloseHandle(process)
 }
 
-// temporaryEnvValue 保存父进程环境变量原值
-type temporaryEnvValue struct {
-	value string
-	set   bool
-}
-
-// setTemporaryEnv 设置子进程继承用环境变量
-func setTemporaryEnv(values map[string]string) func() {
-	oldValues := make(map[string]temporaryEnvValue, len(values))
-	for key, value := range values {
-		oldValue, ok := os.LookupEnv(key)
-		oldValues[key] = temporaryEnvValue{value: oldValue, set: ok}
-		os.Setenv(key, value)
-	}
-	return func() {
-		for key, oldValue := range oldValues {
-			if oldValue.set {
-				os.Setenv(key, oldValue.value)
-			} else {
-				os.Unsetenv(key)
-			}
-		}
-	}
-}
-
-// startHiddenChrome 创建隐藏的独立临时 Chrome
-func startHiddenChrome(chromePath string, profileDir string) (windows.Handle, windows.Handle, error) {
+// startHiddenChrome 以挂起状态（CREATE_SUSPENDED）启动隐藏的独立 Chrome，将 env 追加至继承环境
+// 调用方需自行绑定 Job 并调用 ResumeThread
+func startHiddenChrome(chromePath string, profileDir string, env []string) (windows.Handle, windows.Handle, error) {
 	commandLine := strings.Join([]string{
 		quoteWindowsArg(chromePath),
 		"--user-data-dir=" + quoteWindowsArg(profileDir),
@@ -282,6 +376,11 @@ func startHiddenChrome(chromePath string, profileDir string) (windows.Handle, wi
 		Flags:      startfUseShowWindow,
 		ShowWindow: swHide,
 	}
+	var environment []uint16
+	for _, entry := range append(os.Environ(), env...) {
+		environment = append(append(environment, utf16.Encode([]rune(entry))...), 0)
+	}
+	environment = append(environment, 0)
 	var processInfo windows.ProcessInformation
 	err = windows.CreateProcess(
 		chromePathUTF16,
@@ -289,8 +388,8 @@ func startHiddenChrome(chromePath string, profileDir string) (windows.Handle, wi
 		nil,
 		nil,
 		false,
-		createSuspended,
-		nil,
+		createSuspended|windows.CREATE_UNICODE_ENVIRONMENT,
+		&environment[0],
 		nil,
 		&startupInfo,
 		&processInfo,
@@ -301,7 +400,6 @@ func startHiddenChrome(chromePath string, profileDir string) (windows.Handle, wi
 	return processInfo.Process, processInfo.Thread, nil
 }
 
-// injectDLL 通过 LoadLibraryW 载入 helper
 func injectDLL(process windows.Handle, dllPath string) error {
 	encodedPath, err := windows.UTF16FromString(dllPath)
 	if err != nil {
@@ -345,7 +443,6 @@ func injectDLL(process windows.Handle, dllPath string) error {
 	return nil
 }
 
-// quoteWindowsArg 包裹 Windows 命令行参数
 func quoteWindowsArg(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
 }

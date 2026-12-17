@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -34,8 +35,9 @@ func (admin *runtimeAdmin) UpdateAccountSession(ctx context.Context, accountID s
 	if input.AuthUser < 0 || input.AuthUser >= 10 {
 		return api.AdminAccount{}, invalidAccount(fmt.Errorf("auth_user 无效"))
 	}
-	proxy := account.EffectiveProxy(admin.globalProxy)
-	if requestedProxy := strings.TrimSpace(input.Proxy); requestedProxy != "" {
+	proxy := account.EffectiveProxy(admin.currentGlobalProxy())
+	requestedProxy := strings.TrimSpace(input.Proxy)
+	if requestedProxy != "" {
 		if err := config.ValidateProxy(requestedProxy); err != nil {
 			return api.AdminAccount{}, invalidAccount(err)
 		}
@@ -52,24 +54,36 @@ func (admin *runtimeAdmin) UpdateAccountSession(ctx context.Context, accountID s
 	if !strings.EqualFold(strings.TrimSpace(verification.Email), account.ID) {
 		return api.AdminAccount{}, invalidAccount(fmt.Errorf("新会话的 Google 邮箱与目标账户不一致"))
 	}
-	lease, err := admin.pool.AcquireAccount(ctx, account.ID)
+	commit := admin.accountCommit
+	if commit == nil {
+		commit = func() (*runtimeAdmin, func()) { return admin, func() {} }
+	}
+	target, done := commit()
+	defer done()
+	account, err = target.pool.Account(account.ID)
 	if err != nil {
 		return api.AdminAccount{}, accountOperationError(err)
 	}
-	defer lease.Release()
+	lease, err := target.acquireAccount(ctx, account.ID)
+	if err != nil {
+		return api.AdminAccount{}, accountOperationError(err)
+	}
 	account = lease.Account()
+	current, err := lease.ReloadStorageState()
+	if err != nil {
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
+	}
 	// Browser exports contain cookies and localStorage, not portable device keys.
 	// Retain the account's existing extension instead of accepting new source claims.
-	current := lease.Account().StorageState
 	current.Cookies, current.Origins = state.Cookies, state.Origins
-	config := lease.Account().Config
-	config.AuthUser = input.AuthUser
-	if requestedProxy := strings.TrimSpace(input.Proxy); requestedProxy != "" {
-		config.Proxy = requestedProxy
+	accountConfig := lease.Account().Config
+	accountConfig.AuthUser = input.AuthUser
+	if requestedProxy != "" {
+		accountConfig.Proxy = requestedProxy
 	}
-	update, err := admin.workers.prepareUpdate(account, config)
+	update, err := target.workers.prepareUpdate(account, accountConfig)
 	if err != nil {
-		return api.AdminAccount{}, err
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}
 	committed := false
 	defer func() {
@@ -78,29 +92,29 @@ func (admin *runtimeAdmin) UpdateAccountSession(ctx context.Context, accountID s
 		}
 	}()
 	if err := lease.SaveStorageState(current); err != nil {
-		return api.AdminAccount{}, err
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}
-	if err := lease.SaveConfig(config); err != nil {
-		return api.AdminAccount{}, err
+	if err := lease.SaveConfig(accountConfig); err != nil {
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}
 	update.Commit()
 	committed = true
-	if err := admin.service.changeModels(func() error { return admin.pool.MarkReady(account.ID) }); err != nil {
-		return api.AdminAccount{}, err
+	if err := target.service.changeModels(func() error { return target.pool.MarkReady(account.ID) }); err != nil {
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}
 	renewal, err := readPairingRenewal(account.Directory)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return api.AdminAccount{}, err
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}
 	renewal.RenewedAt = time.Now().UTC()
 	if err := writePairingRenewal(account.Directory, renewal); err != nil {
-		return api.AdminAccount{}, err
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}
 	if err := lease.Release(); err != nil {
 		return api.AdminAccount{}, err
 	}
-	admin.requests.log(account.Config.Label, "INFO", "账户由原浏览器更新会话 | Google 邮箱和模型目录已验证")
-	return admin.account(account.ID)
+	target.requests.log(account.Config.Label, "INFO", "账户由原浏览器更新会话 | Google 邮箱和模型目录已验证")
+	return target.account(account.ID)
 }
 
 // pairingRenewalName 是账户目录中保存配对续签凭据摘要与最近续签时间的文件
@@ -112,13 +126,50 @@ type pairingRenewal struct {
 	RenewedAt   time.Time `json:"renewed_at,omitzero"`
 }
 
-// pairingTokenDigest 返回续签凭据的 SHA-256 十六进制摘要
 func pairingTokenDigest(token string) string {
 	digest := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(digest[:])
 }
 
-// readPairingRenewal 读取账户目录中的配对续签记录
+// pairingRenewalCacheEntry 缓存账户目录中配对续签文件的解析结果
+type pairingRenewalCacheEntry struct {
+	hasToken  bool
+	renewedAt time.Time
+}
+
+// pairingRenewalCache 按规范化账户目录路径缓存配对续签摘要，由 write/remove/clear 同步维护
+var pairingRenewalCache = struct {
+	sync.RWMutex
+	entries map[string]pairingRenewalCacheEntry
+}{entries: map[string]pairingRenewalCacheEntry{}}
+
+func pairingRenewalCacheKey(directory string) string {
+	if directory == "" {
+		return ""
+	}
+	return filepath.Clean(directory)
+}
+
+func updatePairingRenewalCache(directory string, entry pairingRenewalCacheEntry) {
+	key := pairingRenewalCacheKey(directory)
+	if key == "" {
+		return
+	}
+	pairingRenewalCache.Lock()
+	pairingRenewalCache.entries[key] = entry
+	pairingRenewalCache.Unlock()
+}
+
+func clearPairingRenewalCache(directory string) {
+	key := pairingRenewalCacheKey(directory)
+	if key == "" {
+		return
+	}
+	pairingRenewalCache.Lock()
+	delete(pairingRenewalCache.entries, key)
+	pairingRenewalCache.Unlock()
+}
+
 func readPairingRenewal(directory string) (pairingRenewal, error) {
 	var renewal pairingRenewal
 	data, err := os.ReadFile(filepath.Join(directory, pairingRenewalName))
@@ -128,25 +179,64 @@ func readPairingRenewal(directory string) (pairingRenewal, error) {
 	return renewal, json.Unmarshal(data, &renewal)
 }
 
-// writePairingRenewal 写入账户目录中的配对续签记录
+// pairingRenewalState 返回账户最近一次配对续签时间与是否存在续签凭据，优先命中进程内缓存
+// 缓存未命中时持缓存写锁读盘回填，读出记录或文件不存在时回填，其他读取错误不回填
+func pairingRenewalState(directory string) (*time.Time, bool) {
+	key := pairingRenewalCacheKey(directory)
+	if key == "" {
+		return nil, false
+	}
+	pairingRenewalCache.RLock()
+	entry, ok := pairingRenewalCache.entries[key]
+	pairingRenewalCache.RUnlock()
+	if !ok {
+		pairingRenewalCache.Lock()
+		if entry, ok = pairingRenewalCache.entries[key]; !ok {
+			renewal, err := readPairingRenewal(directory)
+			if err == nil {
+				entry = pairingRenewalCacheEntry{
+					hasToken:  renewal.TokenSHA256 != "",
+					renewedAt: renewal.RenewedAt,
+				}
+			}
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				pairingRenewalCache.entries[key] = entry
+			}
+		}
+		pairingRenewalCache.Unlock()
+	}
+	if entry.renewedAt.IsZero() {
+		return nil, entry.hasToken
+	}
+	renewed := entry.renewedAt
+	return &renewed, entry.hasToken
+}
+
+// writePairingRenewal 以 0o600 权限写入账户目录中的配对续签记录
 func writePairingRenewal(directory string, renewal pairingRenewal) error {
 	data, err := json.Marshal(renewal)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(directory, pairingRenewalName), data, 0o600)
-}
-
-// pairingRenewedAt 返回账户目录记录的最近一次配对续签时间，没有续签过时为 nil
-func pairingRenewedAt(directory string) *time.Time {
-	renewal, err := readPairingRenewal(directory)
-	if err != nil || renewal.RenewedAt.IsZero() {
-		return nil
+	if err := os.WriteFile(filepath.Join(directory, pairingRenewalName), data, 0o600); err != nil {
+		return err
 	}
-	return &renewal.RenewedAt
+	updatePairingRenewalCache(directory, pairingRenewalCacheEntry{
+		hasToken:  renewal.TokenSHA256 != "",
+		renewedAt: renewal.RenewedAt,
+	})
+	return nil
 }
 
-// savePairingRenewal 为配对上传的账户保存续签凭据摘要
+// removePairingRenewal 删除账户目录中的配对续签记录，非配对重新导入或浏览器登录后不再保留旧配对标记
+func removePairingRenewal(directory string) error {
+	if err := os.Remove(filepath.Join(directory, pairingRenewalName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	updatePairingRenewalCache(directory, pairingRenewalCacheEntry{})
+	return nil
+}
+
 func (admin *runtimeAdmin) savePairingRenewal(accountID string, token string) error {
 	account, err := admin.pool.Account(accountID)
 	if err != nil {
@@ -155,7 +245,9 @@ func (admin *runtimeAdmin) savePairingRenewal(accountID string, token string) er
 	return writePairingRenewal(account.Directory, pairingRenewal{TokenSHA256: pairingTokenDigest(token)})
 }
 
-// RenewAccountCookies 凭配对上传时签发的续签凭据把原电脑签发的新会话 Cookie 写入账户，账户随后回到可调度状态
+// RenewAccountCookies 以常量时间校验配对续签凭据摘要后，在账户独占租约下替换会话 Cookie
+// 写入前校验新 Cookie 能否生成 AI Studio 授权头，随后重置 Worker、落盘状态、恢复就绪并记录 UTC 续签时刻
+// 调用方（runtimeManager）须持 accountsMu 读锁以阻止期间生成服务换代
 func (admin *runtimeAdmin) RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (api.AdminAccount, error) {
 	account, err := admin.pool.Account(accountID)
 	if err != nil {
@@ -171,7 +263,10 @@ func (admin *runtimeAdmin) RenewAccountCookies(ctx context.Context, accountID st
 	if err != nil {
 		return api.AdminAccount{}, accountOperationError(err)
 	}
-	state := lease.Account().StorageState
+	state, err := lease.ReloadStorageState()
+	if err != nil {
+		return api.AdminAccount{}, errors.Join(err, lease.Release())
+	}
 	state.Cookies = cookies
 	if _, err := aistudio.NewSigner().Authorization(state); err != nil {
 		return api.AdminAccount{}, errors.Join(invalidAccount(fmt.Errorf("认证状态无法用于 AI Studio: %w", err)), lease.Release())

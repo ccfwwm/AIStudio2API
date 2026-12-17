@@ -68,7 +68,7 @@ func (s *musicObjects) URL(k string) string { return "https://cdn.example/" + k 
 
 func TestMusicTaskDurableHTTPAndNativeDelivery(t *testing.T) {
 	service := &musicCatalog{}
-	engine, err := StartMediaTasks(context.Background(), service, "test-key", t.TempDir(), &musicObjects{files: map[string][]byte{}}, 1, 15, time.Minute)
+	engine, err := StartMediaTasks(context.Background(), service, func() string { return "test-key" }, t.TempDir(), &musicObjects{files: map[string][]byte{}}, 1, 15, time.Minute)
 	if err != nil {
 		if strings.Contains(err.Error(), "requires cgo") {
 			t.Skip("SQLite CGO tests run in Linux CI")
@@ -76,7 +76,7 @@ func TestMusicTaskDurableHTTPAndNativeDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer engine.Close()
-	handler := NewHandler(service, Config{APIKey: "test-key", MediaTasks: engine})
+	handler := NewHandler(service, Config{APIKeys: func() string { return "test-key" }, MediaTasks: engine})
 	call := func(method, path, body, idem, key string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+key)

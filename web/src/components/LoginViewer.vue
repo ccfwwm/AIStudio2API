@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '@/api'
+import { useDownloadProgress } from '@/camoufox'
 import { useI18n } from '@/i18n'
+import type { PreparationStatus } from '@/types'
+import CamoufoxProgressBar from './CamoufoxProgressBar.vue'
 import UiIcon from './UiIcon.vue'
 
 // ViewerFrame 是服务端推送的画面所属页面，宽高为 CSS 像素
@@ -20,17 +23,29 @@ interface ViewerDialog {
   value: string
 }
 
-// ViewerMessage 是登录窗口连接上的服务端消息
 type ViewerMessage =
-  | { type: 'status'; status: string }
+  | { type: 'status'; status: string; error?: string }
   | { type: 'dialog'; dialog: ViewerDialog | null }
   | (ViewerFrame & { type: 'frame' })
 
-const props = defineProps<{ view: string; error: string }>()
+const props = defineProps<{
+  view: string
+  error: string
+  camoufox: PreparationStatus | undefined
+  mode?: 'login' | 'verify'
+}>()
 const emit = defineEmits<{ unavailable: []; cancel: []; hide: []; close: [] }>()
-const { t } = useI18n()
+const { t, logText } = useI18n()
+const { percent: camoufoxPercent, sizeText: camoufoxSize } = useDownloadProgress(
+  () => props.camoufox,
+)
+const camoufoxLabel = computed(() =>
+  t(props.camoufox?.download ? 'accounts.downloadingBrowser' : 'camoufox.preparing'),
+)
 
 const status = ref('')
+const checkError = ref('')
+const showCheckDetail = ref(false)
 const frame = ref<ViewerFrame | null>(null)
 const dialog = ref<ViewerDialog | null>(null)
 const dialogText = ref('')
@@ -55,6 +70,7 @@ const resizeObserver = new ResizeObserver(([entry]) => {
 })
 let pendingMove: { x: number; y: number } | null = null
 let moveFrame = 0
+let detailOverlayPressed = false
 // pressed 是已发送按下的键，键为 KeyboardEvent.code，值为按下时发送的 key
 const pressed = new Map<string, string>()
 // touch 是正在进行的单指触摸，移动超过阈值后转为滚动
@@ -67,20 +83,38 @@ let touch: {
   scrolling: boolean
 } | null = null
 
-const visible = computed(() => status.value !== '' || props.error !== '')
+// preparing 表示登录浏览器在等 Camoufox 下载或解压，服务端还没有开始启动浏览器
+const preparing = computed(() => status.value === '' && props.camoufox?.preparing === true)
+const visible = computed(() => status.value !== '' || props.error !== '' || preparing.value)
 const pageURL = computed(() => (frame.value === null ? null : new URL(frame.value.url)))
 const host = computed(() => pageURL.value?.hostname ?? '')
 const secure = computed(() => pageURL.value?.protocol === 'https:')
 const busy = computed(
-  () => props.error === '' && (status.value === 'starting' || status.value === 'saving'),
+  () =>
+    props.error === '' &&
+    (preparing.value ||
+      status.value === 'starting' ||
+      status.value === 'saving' ||
+      status.value === 'checking'),
+)
+const failedTitle = computed(() =>
+  t(props.mode === 'verify' ? 'accounts.liveVerifyFailed' : 'accounts.liveFailed'),
+)
+const dialogTitle = computed(() =>
+  t(
+    props.mode === 'verify' || status.value === 'verifying'
+      ? 'accounts.verifyAccount'
+      : 'accounts.browserLogin',
+  ),
 )
 const statusText = computed(() => {
-  if (props.error !== '') return t('accounts.liveFailed')
-  if (status.value === 'starting') return t('accounts.liveStarting')
+  if (props.error !== '') return failedTitle.value
+  if (preparing.value || status.value === 'starting') return t('accounts.liveStarting')
   if (status.value === 'saving') return t('accounts.liveSaving')
+  if (status.value === 'checking') return t('accounts.liveChecking')
+  if (status.value === 'verifying' || props.mode === 'verify') return t('accounts.liveVerifying')
   return t('accounts.liveWaiting')
 })
-// fitScale 是画面完整放进画布区时的缩放，放得下时为 1
 const fitScale = computed(() => {
   if (frame.value === null || stageSize.value.width === 0) return 1
   return Math.min(
@@ -126,10 +160,11 @@ function connect(): void {
   }
 }
 
-// receive 处理登录阶段、页面对话框与画面元数据
 function receive(message: ViewerMessage): void {
   if (message.type === 'status') {
     status.value = message.status
+    checkError.value = message.error ?? ''
+    if (checkError.value === '') showCheckDetail.value = false
   } else if (message.type === 'dialog') {
     dialog.value = message.dialog
     dialogText.value = message.dialog?.value ?? ''
@@ -162,17 +197,14 @@ async function draw(blob: Blob): Promise<void> {
   }
 }
 
-// send 写出一条消息，连接未打开时丢弃
 function send(message: Record<string, unknown>): void {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
 }
 
-// sendInput 写出一条输入，附带当前画面所属页面
 function sendInput(message: Record<string, unknown>): void {
   if (frame.value !== null) send({ ...message, context: frame.value.context })
 }
 
-// remotePoint 把指针位置换算为页面 CSS 像素
 function remotePoint(event: { clientX: number; clientY: number }): { x: number; y: number } {
   const rect = canvas.value!.getBoundingClientRect()
   const meta = frame.value!
@@ -272,6 +304,7 @@ function touchEnd(event: PointerEvent): void {
 
 function wheel(event: WheelEvent): void {
   event.preventDefault()
+  // deltaMode: 1 为按行（取 16 px），2 为按页，其余为像素
   const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? frame.value!.height : 1
   flushMove()
   sendInput({
@@ -282,13 +315,11 @@ function wheel(event: WheelEvent): void {
   })
 }
 
-// press 写出一次按下并抬起
 function press(key: string): void {
   sendInput({ type: 'key', action: 'down', key })
   sendInput({ type: 'key', action: 'up', key })
 }
 
-// releaseKeys 抬起已按下且符合条件的键
 function releaseKeys(match: (key: string) => boolean = () => true): void {
   for (const [code, key] of pressed) {
     if (!match(key)) continue
@@ -347,7 +378,16 @@ function blur(): void {
   releaseKeys()
 }
 
-// answer 按用户的选择关闭页面对话框
+function pressDetailOverlay(event: PointerEvent): void {
+  detailOverlayPressed = event.target === event.currentTarget
+}
+
+// dismissDetailOverlay 仅在按下与松开都在遮罩本身时关闭，避免框内拖选文字到框外松开时误关
+function dismissDetailOverlay(event: MouseEvent): void {
+  if (detailOverlayPressed && event.target === event.currentTarget) showCheckDetail.value = false
+  detailOverlayPressed = false
+}
+
 function answer(accept: boolean): void {
   send({ type: 'dialog', accept, text: dialogText.value })
   dialog.value = null
@@ -372,10 +412,10 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div
       v-show="visible"
-      class="fixed inset-0 z-[80] flex flex-col bg-canvas"
+      class="fixed inset-x-0 top-[var(--desktop-titlebar,0px)] bottom-0 z-[80] flex flex-col bg-canvas"
       role="dialog"
       aria-modal="true"
-      :aria-label="t('accounts.browserLogin')"
+      :aria-label="dialogTitle"
     >
       <header
         class="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-2 sm:gap-3 sm:px-4"
@@ -392,7 +432,9 @@ onBeforeUnmount(() => {
           <span
             v-else
             class="h-2 w-2 rounded-full"
-            :class="error === '' ? 'bg-green-500' : 'bg-red-500'"
+            :class="
+              error !== '' ? 'bg-red-500' : checkError !== '' ? 'bg-amber-400' : 'bg-green-500'
+            "
           ></span>
           <span class="max-sm:sr-only">{{ statusText }}</span>
         </span>
@@ -422,6 +464,24 @@ onBeforeUnmount(() => {
           {{ error === '' ? t('common.cancel') : t('common.close') }}
         </button>
       </header>
+      <div
+        v-if="checkError !== '' && error === ''"
+        class="flex shrink-0 items-start gap-2 border-b border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 sm:px-4"
+        role="status"
+      >
+        <UiIcon name="warning" :size="15" class="mt-0.5 shrink-0 text-amber-300" />
+        <p class="min-w-0 flex-1 line-clamp-2 [overflow-wrap:anywhere]">
+          <span class="font-medium">{{ t('accounts.liveCheckFailed') }}：</span
+          >{{ logText(checkError) }}
+        </p>
+        <button
+          type="button"
+          class="shrink-0 rounded border border-amber-500/35 bg-panel px-2 py-0.5 text-xs text-amber-200 transition hover:bg-raised"
+          @click="showCheckDetail = true"
+        >
+          {{ t('accounts.reason') }}
+        </button>
+      </div>
       <div ref="stage" class="relative flex min-h-0 flex-1 overflow-auto">
         <canvas
           v-show="frame"
@@ -462,6 +522,23 @@ onBeforeUnmount(() => {
         >
           <UiIcon name="spinner" :size="22" />
           {{ statusText }}
+          <div v-if="preparing" role="status" class="w-72 max-w-[80vw] text-xs">
+            <div class="flex flex-wrap justify-between gap-x-3 gap-y-1">
+              <span>{{ camoufoxLabel }}</span>
+              <span v-if="camoufoxSize" class="font-mono text-gray-500 tabular-nums"
+                >{{ camoufoxSize
+                }}<template v-if="camoufoxPercent !== null">
+                  · {{ camoufoxPercent }}%</template
+                ></span
+              >
+            </div>
+            <CamoufoxProgressBar
+              class="mt-2"
+              :label="camoufoxLabel"
+              :percent="camoufoxPercent"
+              :size-text="camoufoxSize"
+            />
+          </div>
         </div>
         <div
           v-if="reconnecting && error === ''"
@@ -512,6 +589,38 @@ onBeforeUnmount(() => {
           </form>
         </div>
         <div
+          v-if="showCheckDetail && checkError !== '' && error === ''"
+          class="absolute inset-0 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t('accounts.liveCheckFailed')"
+          @pointerdown="pressDetailOverlay"
+          @click="dismissDetailOverlay"
+        >
+          <div
+            class="flex max-h-full w-full max-w-md flex-col rounded-lg border border-line bg-panel p-5 shadow-2xl"
+          >
+            <p class="mb-2 flex shrink-0 items-center gap-2 text-sm font-medium text-amber-300">
+              <UiIcon name="warning" :size="16" />
+              {{ t('accounts.liveCheckFailed') }}
+            </p>
+            <p
+              class="mb-4 min-h-0 overflow-y-auto text-sm [overflow-wrap:anywhere] whitespace-pre-wrap text-gray-300"
+            >
+              {{ logText(checkError) }}
+            </p>
+            <div class="flex justify-end">
+              <button
+                type="button"
+                class="rounded border border-line bg-raised px-4 py-1.5 text-sm text-gray-200 transition hover:bg-line"
+                @click="showCheckDetail = false"
+              >
+                {{ t('common.close') }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div
           v-if="error !== ''"
           class="absolute inset-0 flex items-center justify-center bg-black/40 p-4"
           role="alert"
@@ -521,7 +630,7 @@ onBeforeUnmount(() => {
           >
             <p class="mb-2 flex shrink-0 items-center gap-2 text-sm font-medium text-red-300">
               <UiIcon name="warning" :size="16" />
-              {{ t('accounts.liveFailed') }}
+              {{ failedTitle }}
             </p>
             <p
               class="mb-4 min-h-0 overflow-y-auto text-sm [overflow-wrap:anywhere] whitespace-pre-wrap text-gray-300"

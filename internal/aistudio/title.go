@@ -39,14 +39,16 @@ func (s *PooledService) GenerateTitle(ctx context.Context, request TitleRequest)
 	return title, err
 }
 
-// GenerateTitle 按官网试用页发送 GenerateTitle：正文为提示词、回答与 WAA proof，没有回答时回答位为 null
+// GenerateTitle 按 docs/protocol.md「协议范围、入口与公共头」发送 GenerateTitle
+// 正文为 [prompt, answer, proof]，没有回答时回答位为 null
 func (c *Client) GenerateTitle(ctx context.Context, accountID string, request TitleRequest) (string, error) {
 	var answer any
 	if request.Answer != "" {
 		answer = request.Answer
 	}
-	body, _ := json.Marshal([]any{request.Prompt, answer, nil})
+	body, proofAt, _ := marshalWAAArray([]any{request.Prompt, answer, nil}, 3)
 	rpc := newRPCRequest("GenerateTitle", accountID, "", body, false)
+	rpc.ProofAt = proofAt
 	c.applyBenefitTier(rpc.Method, accountID, rpc.Header)
 	response, err := c.protected.(TitleProtectedTransport).DoProtectedTitle(ctx, request, rpc)
 	if err != nil {
