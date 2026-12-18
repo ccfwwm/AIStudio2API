@@ -630,9 +630,9 @@ func (s *server) handleDurableVideoCreate(w http.ResponseWriter, r *http.Request
 		return
 	}
 	seconds := input.Seconds
-	if len(input.Duration) > 0 {
+	if seconds == "" && len(input.Duration) > 0 {
 		var n int
-		if err = json.Unmarshal(input.Duration, &n); err != nil {
+		if n, err = videoDuration(input.Duration); err != nil {
 			writeOpenAIError(w, 400, "invalid_request", "duration must be an integer")
 			return
 		}

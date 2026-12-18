@@ -75,7 +75,7 @@ type openAIVideoRequest struct {
 	Task           string            `json:"task"`
 	Model          string            `json:"model"`
 	Prompt         string            `json:"prompt"`
-	Seconds        json.RawMessage   `json:"seconds"`
+	Seconds        string            `json:"seconds"`
 	Size           string            `json:"size"`
 	InputReference string            `json:"input_reference"`
 	// Share 覆盖设置里是否分享结果视频
@@ -376,9 +376,7 @@ func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.Vid
 		defer r.MultipartForm.RemoveAll()
 		request.Model = r.FormValue("model")
 		request.Prompt = r.FormValue("prompt")
-		if value := r.FormValue("seconds"); value != "" {
-			request.Seconds, _ = json.Marshal(value)
-		}
+		request.Seconds = r.FormValue("seconds")
 		request.Size = r.FormValue("size")
 		request.Resolution = r.FormValue("resolution")
 		request.AspectRatio = r.FormValue("aspect_ratio")
@@ -426,9 +424,9 @@ func (request openAIVideoRequest) toVideoRequest(image *aistudio.VideoImage) (ai
 		return aistudio.VideoRequest{}, fmt.Errorf("model is required")
 	}
 	duration := 0
-	durationValue := request.Seconds
-	if len(durationValue) == 0 {
-		durationValue = request.Duration
+	durationValue := request.Duration
+	if request.Seconds != "" {
+		durationValue, _ = json.Marshal(request.Seconds)
 	}
 	if len(durationValue) > 0 {
 		var err error
