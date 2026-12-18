@@ -75,7 +75,7 @@ type openAIVideoRequest struct {
 	Task           string            `json:"task"`
 	Model          string            `json:"model"`
 	Prompt         string            `json:"prompt"`
-	Seconds        string            `json:"seconds"`
+	Seconds        json.RawMessage   `json:"seconds"`
 	Size           string            `json:"size"`
 	InputReference string            `json:"input_reference"`
 	// Share 覆盖设置里是否分享结果视频
@@ -376,7 +376,9 @@ func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.Vid
 		defer r.MultipartForm.RemoveAll()
 		request.Model = r.FormValue("model")
 		request.Prompt = r.FormValue("prompt")
-		request.Seconds = r.FormValue("seconds")
+		if value := r.FormValue("seconds"); value != "" {
+			request.Seconds, _ = json.Marshal(value)
+		}
 		request.Size = r.FormValue("size")
 		request.Resolution = r.FormValue("resolution")
 		request.AspectRatio = r.FormValue("aspect_ratio")
@@ -424,16 +426,28 @@ func (request openAIVideoRequest) toVideoRequest(image *aistudio.VideoImage) (ai
 		return aistudio.VideoRequest{}, fmt.Errorf("model is required")
 	}
 	duration := 0
-	if request.Seconds != "" {
+	durationValue := request.Seconds
+	if len(durationValue) == 0 {
+		durationValue = request.Duration
+	}
+	if len(durationValue) > 0 {
 		var err error
-		duration, err = strconv.Atoi(request.Seconds)
+		duration, err = videoDuration(durationValue)
 		if err != nil {
-			return aistudio.VideoRequest{}, fmt.Errorf("seconds must be an integer")
+			return aistudio.VideoRequest{}, err
 		}
 	}
 	aspectRatio, resolution, err := openAIVideoSize(request.Size)
 	if err != nil {
 		return aistudio.VideoRequest{}, err
+	}
+	if request.Size == "" {
+		if request.AspectRatio != "" {
+			aspectRatio = request.AspectRatio
+		}
+		if request.Resolution != "" {
+			resolution = request.Resolution
+		}
 	}
 	return aistudio.VideoRequest{
 		Model: request.Model, Prompt: request.Prompt, DurationSeconds: duration,
